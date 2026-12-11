@@ -14,6 +14,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from orm_lens.drift import (
     ADVISORY_MARK,
@@ -24,6 +25,11 @@ from orm_lens.drift import (
     detect_drift,
     format_drift,
     replay_app,
+)
+from orm_lens.migrations_parser import (
+    _read_migration_tree,
+    analyze_migration_risks,
+    describe_migration_dependency,
 )
 from orm_lens.parser import scan_workspace
 from tests.test_nested_abstract_bases import write_project
@@ -49,6 +55,66 @@ class ReplayTest(unittest.TestCase):
 
     def _write(self, name: str, body: str, deps: str = "[]") -> None:
         (self.migrations / name).write_text(_migration(body, deps), encoding="utf-8")
+
+    def test_drift_replays_annotated_operations(self) -> None:
+        for annotation in ("list", "ClassVar[list]"):
+            with self.subTest(annotation=annotation):
+                migration = self.migrations / "0001_initial.py"
+                source = _migration(
+                    '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+                ).replace("operations = [", f"operations: {annotation} = [")
+                migration.write_text("from typing import ClassVar\n" + source, encoding="utf-8")
+                report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+                self.assertEqual(report.drifted, [])
+
+    def test_drift_ignores_an_annotation_without_operations_value(self) -> None:
+        migration = self.migrations / "0001_initial.py"
+        source = _migration(
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration.write_text(source + "    operations: list\n", encoding="utf-8")
+        report = detect_drift(self.root, declared={"blog": {"post": {"title"}}})
+        self.assertEqual(report.drifted, [])
+
+    def _write_migrations_with_unparenthesized_except(self) -> None:
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = _migration(
+            '        migrations.AddField("post", "slug", models.CharField(max_length=20)),\n',
+            '[("blog", "0001_initial")]',
+        )
+        helper = (
+            "def backfill():\n"
+            "    try:\n"
+            "        pass\n"
+            "    except ValueError, TypeError:\n"
+            "        pass\n\n\n"
+        )
+        (self.migrations / "0002_slug.py").write_text(
+            migration.replace(HEADER, HEADER + helper, 1), encoding="utf-8"
+        )
+
+    def test_drift_replays_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        report = detect_drift(self.root, declared={"blog": {"post": {"title", "slug"}}})
+        self.assertEqual(report.migrations_replayed, 2)
+        self.assertEqual(report.drifted, [])
+
+    def test_risk_analyzes_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        findings = analyze_migration_risks(str(self.root), current_schema={})
+        self.assertIn(
+            ("add_field_not_null_no_default", "0002_slug", "slug"),
+            [(finding.rule, finding.migration, finding.field) for finding in findings],
+        )
+
+    def test_dependency_graph_includes_migration_with_unparenthesized_except(self) -> None:
+        self._write_migrations_with_unparenthesized_except()
+        result = describe_migration_dependency("blog", str(self.root))
+        self.assertEqual(result["leaves"], ["0002_slug"])
+        self.assertEqual(result["migrations"][1]["operations"], ["AddField"])
 
     def test_create_model_seeds_the_field_set(self) -> None:
         self._write(
@@ -132,6 +198,218 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(report.migrations_replayed, 2)
         self.assertEqual(report.drifted, [])
 
+    # --- operation subclasses imported from a helper module (#463) --------
+
+    ADD_FIELD_IF_MISSING = (
+        "class AddFieldIfMissing(migrations.AddField):\n"
+        "    def database_forwards(self, app_label, schema_editor, from_state, to_state):\n"
+        "        pass\n"
+    )
+
+    def _drift_with_helper(
+        self, helper: str | None, imports: str, call: str, module: str = "helpers/ops.py"
+    ) -> DriftReport:
+        """``post.note`` is added only by ``call``, a class from ``module``.
+
+        The shape of PostHog's ``AddFieldIfMissing``: the model declares
+        ``note``, and the one migration that adds it imports the operation.
+        With ``helper=None`` the test has already put the module in place.
+        """
+        if helper is not None:
+            path = self.root / module
+            path.parent.mkdir(parents=True, exist_ok=True)
+            (path.parent / "__init__.py").touch()
+            path.write_text(HEADER + helper, encoding="utf-8")
+        self._write(
+            "0001_initial.py",
+            '        migrations.CreateModel(name="Post", fields=[("title", None)]),\n',
+        )
+        migration = _migration(
+            f'        {call}(model_name="post", name="note", field=models.TextField(null=True)),\n',
+            '[("blog", "0001_initial")]',
+        )
+        (self.migrations / "0002_note.py").write_text(
+            migration.replace(HEADER, HEADER + imports + "\n\n\n", 1), encoding="utf-8"
+        )
+        return detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+
+    def test_drift_replays_an_operation_subclass_imported_from_a_helper(self) -> None:
+        forms = [
+            ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing", "helpers/ops.py"),
+            ("from helpers.ops import AddFieldIfMissing as AddNote", "AddNote", "helpers/ops.py"),
+            ("import helpers.ops", "helpers.ops.AddFieldIfMissing", "helpers/ops.py"),
+            ("import helpers.ops as ops", "ops.AddFieldIfMissing", "helpers/ops.py"),
+            ("from helpers import ops", "ops.AddFieldIfMissing", "helpers/ops.py"),
+            # A relative import of a module in the app's own package.
+            ("from ..ops import AddFieldIfMissing", "AddFieldIfMissing", "blog/ops.py"),
+        ]
+        for imports, call, module in forms:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call, module)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual(report.drifted, [])
+
+    def test_imported_subclass_that_changes_the_state_is_still_ignored(self) -> None:
+        for method in ("state_forwards(self, app_label, state)", "__init__(self, *args, **kwargs)"):
+            helper = (
+                "class AddFieldIfMissing(migrations.AddField):\n"
+                f"    def {method}:\n"
+                "        pass\n"
+            )
+            for imports, call in (
+                ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+                ("import helpers.ops", "helpers.ops.AddFieldIfMissing"),
+            ):
+                with self.subTest(method=method, imports=imports):
+                    report = self._drift_with_helper(helper, imports, call)
+                    self.assertEqual(
+                        [d.missing_in_migrations for d in report.drifted], [["note"]]
+                    )
+
+    def test_imported_class_that_does_not_extend_add_field_is_ignored(self) -> None:
+        for helper in (
+            "class AddFieldIfMissing:\n    pass\n",
+            "class AddFieldIfMissing(migrations.RunPython):\n    pass\n",
+        ):
+            with self.subTest(helper=helper):
+                report = self._drift_with_helper(
+                    helper, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+                )
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_imported_operation_that_cannot_be_found_or_read_is_ignored(self) -> None:
+        add = self.ADD_FIELD_IF_MISSING
+        broken = add + "def broken(:\n"
+        cases = [
+            # helpers/ops.py defines a matching class, but it is not the
+            # module imported: nothing is guessed from the class name.
+            (add, "from vendor.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+            (add, "import vendor.ops", "vendor.ops.AddFieldIfMissing"),
+            # The module is there, but defines no such class.
+            (add, "from helpers.ops import AddNote", "AddNote"),
+            # The module is there, but does not parse.
+            (broken, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+        ]
+        for helper, imports, call in cases:
+            with self.subTest(imports=imports, call=call):
+                report = self._drift_with_helper(helper, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_imported_name_replaced_later_in_the_migration_is_ignored(self) -> None:
+        # Python calls whatever the name is bound to last, so once the
+        # imported class is replaced the call no longer adds the field.
+        imported = "from helpers.ops import AddFieldIfMissing as AddIf\n"
+        cases = [
+            (imported + "def AddIf(**kwargs):\n    return migrations.RunPython(print)", "AddIf"),
+            (imported + "AddIf = migrations.RunPython", "AddIf"),
+            (imported + "AddIf: type = migrations.RunPython", "AddIf"),
+            (imported + "AddIf += ()", "AddIf"),
+            (imported + "Other, AddIf = None, migrations.RunPython", "AddIf"),
+            (imported + "class AddIf(migrations.RunPython):\n    pass", "AddIf"),
+            (imported + "from vendor.ops import AddIf", "AddIf"),
+            ("import helpers.ops as ops\nops = None", "ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_latest_binding_of_an_imported_name_wins(self) -> None:
+        cases = [
+            # Imported again after being replaced: the import is in effect.
+            (
+                "AddIf = migrations.RunPython\n"
+                "from helpers.ops import AddFieldIfMissing as AddIf",
+                "AddIf",
+            ),
+            # An annotation without a value does not rebind the name.
+            (
+                "from helpers.ops import AddFieldIfMissing as AddIf\nAddIf: type",
+                "AddIf",
+            ),
+            # Setting an attribute does not rebind the name.
+            ("import helpers.ops\nhelpers.ops.flag = True", "helpers.ops.AddFieldIfMissing"),
+        ]
+        for imports, call in cases:
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(self.ADD_FIELD_IF_MISSING, imports, call)
+                self.assertEqual(report.drifted, [])
+
+    def _link(self, link: Path, target: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are not supported here: {exc}")
+
+    def test_helper_symlinked_from_outside_the_root_is_not_read(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        outside = Path(td.name) / "helpers"
+        outside.mkdir()
+        (outside / "__init__.py").touch()
+        (outside / "ops.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (outside / "more.py").write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        # A linked file inside a real package, and a linked package.
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", outside / "ops.py")
+        self._link(self.root / "vendor", outside)
+        for imports, call in (
+            ("from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"),
+            ("from vendor.more import AddFieldIfMissing", "AddFieldIfMissing"),
+        ):
+            with self.subTest(imports=imports):
+                report = self._drift_with_helper(None, imports, call)
+                self.assertEqual(report.migrations_replayed, 2)
+                self.assertEqual([d.missing_in_migrations for d in report.drifted], [["note"]])
+
+    def test_helper_symlinked_inside_the_root_is_read_once(self) -> None:
+        shared = self.root / "shared" / "ops.py"
+        shared.parent.mkdir()
+        shared.write_text(HEADER + self.ADD_FIELD_IF_MISSING, encoding="utf-8")
+        (self.root / "helpers").mkdir()
+        (self.root / "helpers" / "__init__.py").touch()
+        self._link(self.root / "helpers" / "ops.py", shared)
+        self._link(self.root / "helpers" / "more.py", shared)
+        report = self._drift_with_helper(
+            None, "from helpers.ops import AddFieldIfMissing", "AddFieldIfMissing"
+        )
+        self.assertEqual(report.drifted, [])
+        # A second link to the same file is not parsed again.
+        note = (self.migrations / "0002_note.py").read_text(encoding="utf-8")
+        (self.migrations / "0003_more.py").write_text(
+            note.replace("helpers.ops", "helpers.more").replace(
+                '("blog", "0001_initial")', '("blog", "0002_note")'
+            ),
+            encoding="utf-8",
+        )
+        with patch("orm_lens.drift._read_migration_tree", wraps=_read_migration_tree) as read:
+            report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+        self.assertEqual(report.drifted, [])
+        self.assertEqual([c.args[0] for c in read.call_args_list].count(shared.resolve()), 1)
+
+    def test_each_helper_module_is_parsed_once_per_run(self) -> None:
+        self._drift_with_helper(
+            self.ADD_FIELD_IF_MISSING, "import helpers.ops", "helpers.ops.AddFieldIfMissing"
+        )
+        note = (self.migrations / "0002_note.py").read_text(encoding="utf-8")
+        (self.migrations / "0003_note_again.py").write_text(
+            note.replace('("blog", "0001_initial")', '("blog", "0002_note")'), encoding="utf-8"
+        )
+        shop = self.root / "shop" / "migrations"
+        shop.mkdir(parents=True)
+        (shop / "0001_note.py").write_text(note, encoding="utf-8")
+
+        with patch("orm_lens.drift._read_migration_tree", wraps=_read_migration_tree) as read:
+            report = detect_drift(self.root, declared={"blog": {"post": {"title", "note"}}})
+
+        self.assertEqual(report.migrations_replayed, 4)
+        helper = (self.root / "helpers" / "ops.py").resolve()
+        self.assertEqual([c.args[0] for c in read.call_args_list].count(helper), 1)
+
     def test_rename_model_carries_the_fields(self) -> None:
         self._write(
             "0001_initial.py",
@@ -173,6 +451,82 @@ class ReplayTest(unittest.TestCase):
         )
         state, _ = replay_app(self.migrations)
         self.assertEqual(state, {"entry": {"action"}})
+
+    def test_run_sql_state_operations_keyword_are_replayed(self) -> None:
+        # `RunSQL(..., state_operations=[...])` tells Django what the raw SQL
+        # changed, exactly like the wrapper does.
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE shop_order DROP COLUMN old",\n'
+            '            state_operations=[migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code"}})
+
+    def test_run_sql_state_operations_are_read_positionally(self) -> None:
+        # RunSQL(sql, reverse_sql, state_operations): third positional argument.
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE shop_order DROP COLUMN old",\n'
+            "            migrations.RunSQL.noop,\n"
+            '            [migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code"}})
+
+    def test_run_sql_without_state_operations_does_not_change_state(self) -> None:
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_sql_only.py",
+            '        migrations.RunSQL("ALTER TABLE shop_order DROP COLUMN old"),\n'
+            '        migrations.RunSQL("SELECT 1", migrations.RunSQL.noop),\n',
+            deps='[("blog", "0001_initial")]',
+        )
+        state, _ = replay_app(self.migrations)
+        self.assertEqual(state, {"order": {"code", "old"}})
+
+    def test_run_sql_state_operations_clear_drift(self) -> None:
+        # The repro from #454: a column dropped with raw SQL plus a matching
+        # `RemoveField` state operation is not "migrated but no longer declared".
+        self._write(
+            "0001_initial.py",
+            "        migrations.CreateModel(\n"
+            '            name="Order", fields=[("code", None), ("old", None)],\n'
+            "        ),\n",
+        )
+        self._write(
+            "0002_drop_old.py",
+            "        migrations.RunSQL(\n"
+            '            "ALTER TABLE blog_order DROP COLUMN old",\n'
+            '            state_operations=[migrations.RemoveField("order", "old")],\n'
+            "        ),\n",
+            deps='[("blog", "0001_initial")]',
+        )
+        report = detect_drift(self.root, declared={"blog": {"order": {"code"}}})
+        self.assertEqual(report.drifted, [])
 
     def test_database_operations_do_not_change_state(self) -> None:
         # `database_operations` are SQL-only; Django's state never sees them.
@@ -608,6 +962,47 @@ class DetectDriftTest(unittest.TestCase):
 
         self.assertEqual(detect_drift(self.root).drifted, [])
 
+    def test_parent_link_through_abstract_classes(self) -> None:
+        blog = self.root / "blog"
+        (blog / "models.py").write_text(
+            "from django.db import models\n\n"
+            "class Status(models.Model):\n"
+            "    content = models.TextField()\n"
+            "\n"
+            "class BookStatus(Status):\n"
+            "    book = models.CharField(max_length=100)\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class RatedStatus(BookStatus):\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class Comment(BookStatus):\n"
+            "    pass\n"
+            "\n"
+            "class Review(RatedStatus):\n"
+            "    pass\n"
+            "\n"
+            "class TimeStamped(models.Model):\n"
+            "    created = models.DateTimeField()\n"
+            "    class Meta:\n"
+            "        abstract = True\n"
+            "\n"
+            "class Note(TimeStamped):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+
+        models = {
+            model.name: model
+            for app in scan_workspace(str(self.root)).apps
+            for model in app.models
+        }
+        self.assertEqual(models["Comment"].implicit_parent_links, {"status_ptr"})
+        self.assertEqual(models["Review"].implicit_parent_links, {"status_ptr"})
+        self.assertEqual(models["Note"].implicit_parent_links, set())
+
     def test_explicit_parent_link_uses_effective_meta_app_label(self) -> None:
         blog = self.root / "blog"
         (blog / "models.py").write_text(
@@ -818,6 +1213,27 @@ class DetectDriftTest(unittest.TestCase):
                 '        migrations.CreateModel(name="PublishedPost", fields=[\n'
                 '            ("parent", None), ("summary", None),\n'
                 '        ]),\n',
+                '[("blog", "0001_initial")]',
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(detect_drift(self.root).drifted, [])
+
+    def test_generic_foreign_key_is_not_a_migrated_column(self) -> None:
+        # Django never writes a GenericForeignKey to a migration.
+        (self.root / "blog" / "models.py").write_text(
+            "from django.contrib.contenttypes.fields import GenericForeignKey\n"
+            "from django.db import models\n\n"
+            "class Post(models.Model):\n"
+            "    title = models.CharField(max_length=100)\n"
+            "    object_id = models.PositiveIntegerField()\n"
+            '    content_object = GenericForeignKey("content_type", "object_id")\n',
+            encoding="utf-8",
+        )
+        (self.root / "blog" / "migrations" / "0002_object_id.py").write_text(
+            _migration(
+                '        migrations.AddField(model_name="post", name="object_id", field=None),\n',
                 '[("blog", "0001_initial")]',
             ),
             encoding="utf-8",
@@ -1062,6 +1478,100 @@ class SameAppNameTwiceTest(unittest.TestCase):
             )
 
 
+class SameFolderNameDistinctLabelsTest(unittest.TestCase):
+    """#308: apps in same-named folders with distinct configured labels.
+
+    Ralph ships five test apps, each in a folder called ``tests``, with
+    labels ``tests``, ``custom_fields_tests``, ``mixins_tests`` and so on.
+    Grouping the replayed side by folder name merged all five into one
+    ``tests`` app, while the declared side keyed models by package — the
+    two sides could never agree. Grouping is by the resolved label now,
+    on both sides.
+    """
+
+    def _write_app(
+        self, root: Path, rel: str, label: str | None, model: str
+    ) -> Path:
+        app = root / rel
+        migrations = app / "migrations"
+        migrations.mkdir(parents=True)
+        (app / "__init__.py").write_text("", encoding="utf-8")
+        (migrations / "__init__.py").write_text("", encoding="utf-8")
+        if label is not None:
+            (app / "apps.py").write_text(
+                "from django.apps import AppConfig\n\n"
+                "class TestsConfig(AppConfig):\n"
+                f"    name = {app.name!r}\n"
+                f"    label = {label!r}\n",
+                encoding="utf-8",
+            )
+        (migrations / "0001_initial.py").write_text(
+            _migration(
+                f'        migrations.CreateModel(name="{model}", fields=[\n'
+                '            ("id", None), ("name", None),\n'
+                "        ]),\n"
+            ),
+            encoding="utf-8",
+        )
+        (app / "models.py").write_text(
+            "from django.db import models\n\n"
+            f"class {model}(models.Model):\n"
+            "    name = models.CharField(max_length=10)\n",
+            encoding="utf-8",
+        )
+        return app
+
+    def _ralph_like_project(self, root: Path) -> None:
+        self._write_app(root, "tests", None, "Order")
+        self._write_app(root, "lib/mixins/tests", "mixins_tests", "MacModel")
+        self._write_app(
+            root, "lib/permissions/tests", "permissions_tests", "Article"
+        )
+
+    def test_distinct_labels_are_scanned_as_separate_apps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._ralph_like_project(root)
+
+            report = detect_drift(str(root))
+
+            self.assertEqual(report.apps_scanned, 3)
+            self.assertEqual(report.drifted, [])
+
+    def test_real_drift_is_attributed_to_the_configured_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._ralph_like_project(root)
+            app = root / "lib" / "mixins" / "tests"
+            (app / "models.py").write_text(
+                "from django.db import models\n\n"
+                "class MacModel(models.Model):\n"
+                "    name = models.CharField(max_length=10)\n"
+                "    never_migrated = models.IntegerField(default=0)\n",
+                encoding="utf-8",
+            )
+
+            report = detect_drift(str(root))
+
+            self.assertEqual(len(report.drifted), 1)
+            drift = report.drifted[0]
+            self.assertEqual(drift.app, "mixins_tests")
+            self.assertEqual(drift.model, "macmodel")
+            self.assertEqual(drift.missing_in_migrations, ["never_migrated"])
+            self.assertTrue(drift.is_blocking)
+
+    def test_copies_of_one_labelled_app_still_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_app(root, "a/tests", "shared_tests", "Alpha")
+            self._write_app(root, "b/tests", "shared_tests", "Beta")
+
+            report = detect_drift(str(root))
+
+            self.assertEqual(report.apps_scanned, 1)
+            self.assertEqual(report.drifted, [])
+
+
 class NestedAbstractBaseDriftTest(unittest.TestCase):
     """#309: a field from ``NamedMixin.NonUnique`` is declared, not drift."""
 
@@ -1112,3 +1622,26 @@ class BlockingPolicyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoricalModelTest(unittest.TestCase):
+    def _undeclared(self, name: str, fields: tuple[str, ...]) -> list[str]:
+        columns = "".join(f'("{f}", models.TextField()), ' for f in fields)
+        with tempfile.TemporaryDirectory() as td:
+            migrations = Path(td) / "shop" / "migrations"
+            migrations.mkdir(parents=True)
+            (migrations.parent / "models.py").write_text("", encoding="utf-8")
+            (migrations / "0001_initial.py").write_text(
+                _migration(f'        migrations.CreateModel(name="{name}", fields=[{columns}]),\n'),
+                encoding="utf-8",
+            )
+            report = detect_drift(td)
+        return [d.model for d in report.drifted]
+
+    def test_history_models_are_skipped_under_any_name(self) -> None:
+        fields = ("code", "history_id", "history_date", "history_type")
+        for name in ("HistoricalOrder", "OrderLog"):
+            self.assertEqual(self._undeclared(name, fields), [], name)
+
+    def test_a_model_with_only_a_history_date_is_still_reported(self) -> None:
+        self.assertEqual(self._undeclared("HistoricalOrder", ("history_date",)), ["historicalorder"])

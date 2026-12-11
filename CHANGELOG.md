@@ -7,9 +7,462 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [py-1.18.5] - 2026-11-27
+### Added
 
-> Findings in GitLab merge requests; treebeard columns in drift.
+- **Vietnamese rule and schema-drift translations.** Restore the Vietnamese
+  references for `DOL008`, `DOL022`, `DOL031`, `DOL032` and `drift` under
+  `docs/i18n/rules/vi/` and link to them from the Vietnamese rule index.
+  Refs #499.
+
+- **Spanish translations for the queryset rules.** The documentation for
+  `DOL001` through `DOL008` is now available in Spanish under
+  `docs/i18n/rules/es/`, with the Spanish rule index updated to link directly
+  to the translated pages. Refs #99.
+
+- **Prisma schemas (preview).** `scan`, `list`, `describe`, `hover`, `er` and
+  the matching MCP tools now read `.prisma` files, including schemas split
+  over several files, without Node, the Prisma CLI or a database. Foreign
+  keys show what happens on delete, using Prisma's default when `onDelete`
+  isn't set. A Django or SQLAlchemy relation never points at a Prisma model,
+  and the JSON for Django and SQLAlchemy models is unchanged. See
+  [Prisma schemas](docs/rules/prisma.md).
+- **Drizzle schemas (preview).** The same commands and MCP tools read the
+  snapshot `drizzle-kit generate` writes next to every migration, in both
+  layouts (0.x `meta/` and 1.x migration folders), on PostgreSQL, MySQL and
+  SQLite, with no Node, drizzle-kit or database. Each foreign key shows its
+  `onDelete`; composite, shared and one-to-one keys are kept. Checked on 13
+  projects (663 tables, 1385 foreign keys). The MCP server also accepts a
+  workspace that only has a Drizzle snapshot, and `migration-risk` reads
+  the SQL migrations of drizzle-kit 1.x folders too. See
+  [Drizzle schemas](docs/rules/drizzle.md).
+- **Rails schemas (preview).** The same commands and MCP tools read
+  `db/schema.rb` and the per-database `db/*_schema.rb` of Rails 8, with no
+  Ruby or database: tables, primary keys from `id:` / `primary_key:`,
+  columns, unique indexes, and `add_foreign_key` with its `on_delete`. When
+  `column:` is left out, the singular of the target table is worked out and
+  checked against the table's columns. Checked on 9 projects (777 tables,
+  671 foreign keys). See [Rails schemas](docs/rules/rails.md).
+- **EF Core schemas (preview).** The same commands and MCP tools read the
+  `*ModelSnapshot.cs` of EF Core migrations, with no .NET SDK or build:
+  entities with their table and schema, columns (`HasColumnName`,
+  `HasColumnType`, nullability, defaults), keys, alternate keys and unique
+  indexes, and relationships with `OnDelete`. Table-per-hierarchy types are
+  folded into their base table, as the database has them. Checked on 11
+  snapshots of 7 projects (491 tables, 621 foreign keys). See
+  [EF Core schemas](docs/rules/efcore.md).
+- **TypeORM entities (preview).** The same commands and MCP tools read the
+  `@Entity()` classes of the packages that depend on `typeorm`, with no Node
+  or compiler: columns with the names and types TypeORM gives them, the
+  columns of base classes and mixins, a project's own column decorators,
+  keys of `@ManyToOne` and owning `@OneToOne` (the `authorId` TypeORM adds
+  included) with `onDelete`, `@JoinTable` join tables and single-table
+  inheritance. Checked on n8n, Twenty, ToolJet, Vendure and Medusa (544
+  tables, 79 join tables, 785 foreign keys). See
+  [TypeORM entities](docs/rules/typeorm.md).
+- **Sequelize models (preview).** The same commands and MCP tools read the
+  models of the packages that depend on `sequelize`: sequelize-typescript
+  classes, `Model.init` and `sequelize.define`, with the associations made
+  anywhere in the package. The `id`, timestamps and keys Sequelize adds are
+  added, with its names (`UserId`, `underscored`, plural table names) and the
+  delete policy it gives each constraint. Checked on PeerTube, Outline, the
+  Open Collective API and Juice Shop (192 models, 426 foreign keys). See
+  [Sequelize models](docs/rules/sequelize.md).
+- **GORM models (preview).** The same commands and MCP tools read the Go
+  structs of the modules that require `gorm.io/gorm`: the tables
+  `AutoMigrate` builds, with embedded structs, GORM's names (`TableName()`,
+  snake_case and plural) and the belongs-to, has-one, has-many and
+  many2many keys it finds, with their `constraint:` delete policy. Checked
+  on 1Panel, PhotoPrism, gin-vue-admin, new-api, go-admin and gotify (250
+  tables, 3 join tables, 56 foreign keys). See [GORM models](docs/rules/gorm.md).
+- **JPA entities (preview).** The same commands and MCP tools read the
+  `@Entity` classes of the Maven and Gradle modules that depend on JPA
+  (Hibernate, Spring Data JPA, EclipseLink): their tables with
+  `@MappedSuperclass` columns, `@Embedded` values, the three inheritance
+  strategies, join tables and `@ElementCollection` tables, and the keys of
+  `@ManyToOne`, `@OneToOne`, `@OneToMany` and `@ManyToMany` with their
+  `@OnDelete` policy (`cascade` is listed apart, as it isn't the
+  database's). Names follow Hibernate's default strategies or Spring
+  Boot's snake_case, and the strategy the configuration names. Checked
+  against the schemas of PetClinic, JHipster, eladmin, Keycloak,
+  ThingsBoard and Fineract: all 446 tables that have an entity, 4139 of
+  4197 columns and 384 of 579 foreign keys (the others are on columns the
+  entities map as plain ids). Kotlin entities are not read yet. See
+  [JPA entities](docs/rules/jpa.md).
+- **Laravel Eloquent (preview).** The same commands and MCP tools read
+  Laravel projects with no PHP, Composer or database: the migrations in
+  `database/migrations` are replayed in the order `php artisan migrate` runs
+  them (after a `schema:dump` when there is one), with the `Blueprint`
+  columns, modifiers, `->change()`, indexes, foreign keys and their delete
+  policy, renames and drops, and the SQL of `DB::statement`. A small
+  interpreter follows the PHP around those calls (variables, loops over
+  arrays, helper methods, static properties, `config()`, `Schema::hasColumn`
+  and `getIndexes`). The Laravel version in `composer.lock` decides what
+  `->change()` keeps and where `constrained()` points. Each table is listed
+  under the Eloquent model that maps it (`$table`, else
+  `Str::snake(Str::pluralStudly())`), with the model's relationships and
+  their pivot tables. Checked against the databases `php artisan migrate`
+  builds for Koel, Monica, Firefly III, Snipe-IT and Akaunting: all 357
+  tables their own migrations create, 3961 of 3979 columns and 442 of 443
+  foreign keys (the rest are on tables of packages' migrations in `vendor/`,
+  or on a column renamed from data). See
+  [Laravel Eloquent](docs/rules/eloquent.md).
+- **migration-risk: SQL migrations (preview).** Prisma, Drizzle, Supabase,
+  Flyway, golang-migrate (and tools with its `*.up.sql` naming), goose and
+  dbmate keep migrations as SQL; `migration-risk` and the MCP tool now read
+  them with the Alembic rules and severities: a NOT NULL column without a
+  default on a populated table is critical, locking indexes, constraints,
+  type changes, drops and renames are warnings. The dialect comes from
+  `migration_lock.toml`, the Drizzle journal or snapshot, or the directory
+  name, and MySQL and SQLite skip the rules that do not apply to them.
+  Checked on 2539 migrations of Cal.com, Documenso, Umami, Langfuse, Trigger.dev, lobe-chat
+  and openstatus; Django and Alembic findings on the 29 regression projects
+  are unchanged. The MCP server also accepts a workspace that has SQL
+  migrations and no Python project. See `docs/rules/sql-migrations.md`.
+
+### Fixed
+
+- **Fields declared in another file say which one.** For Prisma, Drizzle,
+  Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Eloquent models, a field
+  whose `lineNumber` is in another file than the model's `filePath` (a
+  mapped superclass, an embedded struct, a later migration) now carries
+  `declarationFile` in the JSON. Django and SQLAlchemy output is unchanged.
+- **`describe app.Model` finds apps with a dot in their name.** An app named
+  after its directory (`api.v2`) is matched on each dot in turn, so the name
+  `list` prints (`api.v2.User`) resolves.
+- **DBML export quotes app and model names that are not plain identifiers.**
+  An app named after its directory, such as `laravel.io` or `api.v2`, produced
+  `Table laravel.io.User`, and a Sequelize `define('Audit.Log', ...)` model
+  `Table sequelize.Audit.Log`, both of which DBML rejects or misreads. Each
+  part is now quoted on its own (`"laravel.io".User`,
+  `sequelize."Audit.Log"`) in tables and refs. Output for names that are
+  plain identifiers, which covers Django app labels, is unchanged.
+
+- **Sequelize virtual attributes are no longer exported as database columns.**
+  `VIRTUAL` fields stay available for inheritance resolution but are omitted
+  from schema output and ER diagrams, matching Sequelize. Fixes #494.
+
+- **Rule pages DOL005, DOL007 and DOL008 corrected in every language.** The
+  DOL008 suppression example used `# noqa`, which orm-lens ignores; it now uses
+  `# orm-lens-disable-line DOL008`. `FieldError` is raised when `filter()` builds
+  the query, not on evaluation. The DOL007 list example had a one-line loop the
+  rule does not read, and DOL005 no longer claims `.exclude()` and `~Q` always
+  differ on multi-valued relations.
+
+- **Rule pages DOL011, DOL013, DOL014, DOL015 and DOL021 corrected in every language.**
+  They now say that a call split across lines is not checked, and DOL013 that
+  a positional `on_delete` counts. DOL014 notes that PostgreSQL (Django 4.2+)
+  and SQLite (Django 5.2+) accept a `CharField` without `max_length`. DOL015
+  says that only the generated form enforces a `TextField` limit, not
+  `full_clean()`, and that SQLite does not enforce `varchar(n)`. DOL021 no
+  longer claims that `==` between naive and aware datetimes raises, or that
+  `startproject` has set `USE_TZ = True` only since Django 4.0. The Vietnamese rule index listed rules that
+  don't exist: it now matches the pages, DOL021 is retranslated, and five
+  Vietnamese pages that described other rules are removed.
+
+- **SARIF help links for Alembic rules.** They pointed at anchors in
+  `docs/rules/migrations.md` that do not exist; they now open
+  `docs/rules/alembic.md`.
+
+- **parser: custom django-taggit tag and through models are recognized.**
+  The parser includes the inherited `TagBase` fields and respects an earlier
+  plain base that explicitly removes a field with `slug = None`.
+  Fixes #405 (#418).
+
+- **parser: a plain class is never a model, even when a model shares its name.**
+  `class Group:` or `class Group(object):` next to a real `Group(models.Model)`
+  was emitted as a second model. Fixes #401 (#411).
+
+- **parser: django-polymorphic's content-type relation is recognized.**
+  `polymorphic_ctype` belongs to the first concrete `PolymorphicModel` subclass
+  and is not reported again on multi-table children. Fixes #403 (#412).
+
+- **parser: `field = cast(Any, None)` removes an inherited field.** Typed
+  projects such as PostHog write it instead of `= None` so mypy accepts the
+  override; `typing.cast(...)` and types with commas (`dict[str, Any]`) work
+  too. Fixes #408 (#413).
+
+- **parser: a field class imported as `cast` is not read as a removal.**
+  After `from django.db.models import CharField as cast`, the line
+  `username = cast("Display name", None)` declares a `CharField` again, in
+  both parsers. The alias counts only when it is imported before the
+  assignment, so `typing.cast(Any, None)` still removes the field (#497).
+
+- **parser: models in sub-packages below `models/` are scanned.** Both
+  parsers opened only files directly inside a `models/` folder, so PostHog's
+  `models/team/team.py` and Plane's `db/models/integration/` were invisible
+  and drift reported their tables as stale. The search for an enclosing
+  `models/` package stops at the first directory that is not a package, so
+  apps under an unrelated folder named `models` keep their own labels. An
+  excluded helper base such as `Handler` no longer hides an explicit
+  `models.Model` base. Fixes #399 (#435).
+
+- **drift: operation subclasses imported from a helper module are replayed.**
+  A field added with a subclass of `migrations.AddField` defined in another
+  module, such as PostHog's `AddFieldIfMissing`, was reported as never
+  migrated, a blocking finding. The module is now found inside the project
+  and parsed without running it, with the same rules as a subclass defined in
+  the migration itself. Both `from helpers.ops import AddFieldIfMissing` and a
+  full-path `helpers.ops.AddFieldIfMissing(...)` call work. Fixes #463 (#473).
+
+### Fixed
+
+- **parser: find a base class in a neighbouring source folder.** In a monorepo
+  with several source folders on the Python path, an absolute import that finds
+  nothing above the importing file is now tried in the other source folders,
+  but only when exactly one of them has the module. Files that `exclude_globs`
+  skips don't count as a match, and `from core import models` tries `core.models`
+  before the other source folders. Fixes #462.
+
+## [py-1.18.8] - 2026-12-01
+
+> Fewer false drift reports, and more third-party fields recognised.
+
+### Fixed
+
+- **migration-risk: replay the effective operations assignment.** Respect the
+  final assigned list, including annotated assignments, so overwritten operations
+  do not produce findings or hide later varchar narrowing. Annotation-only
+  declarations retain the previous value; assignments that build on earlier
+  operations retain their findings. Fixes #452 (#453).
+
+- **nplusone: actionable advice for cache-bypassing related-manager calls.**
+  Simple filtered reads now suggest `Prefetch(..., queryset=..., to_attr=...)`
+  and reading the stored list. Other cache-bypassing calls suggest moving or
+  batching the per-row operation. Related-manager querysets passed directly to
+  Django's `Subquery` or `Exists` are no longer flagged. Fixes #443
+  (#450).
+
+- **drift: annotated migration operation lists are replayed.** Declaring
+  `operations: list` or `operations: ClassVar[list]` with a value no longer
+  causes false missing-migration findings. Fixes #455 (#467).
+
+- **parser: recognize directly imported GeoDjango fields.** Spatial fields
+  such as `PointField` and `PolygonField` appear in scans and no longer cause
+  false extra-column reports in drift checks. Fixes #461
+  (#464).
+
+- **drift: `state_operations` passed to `RunSQL` are replayed.** `RunSQL`
+  takes `state_operations` (third positional argument) to tell Django what its
+  raw SQL changed, but only `SeparateDatabaseAndState` was read. A field
+  removed that way was still reported as "migrated but no longer declared".
+  Fixes #454 (#465).
+
+- **parser: django-annoying's `AutoOneToOneField` is read as a one-to-one
+  relation.** The field was skipped, so `drift` reported an extra column and
+  `cascade` missed the rows deleted with the target. The TypeScript and Python
+  parsers both map it to `OneToOneField`. Fixes #457
+  (#466).
+
+- **drift: django-simple-history models are no longer reported as stale tables.**
+  An undeclared model with `history_id`, `history_date` and `history_type` is skipped,
+  whatever its name. Fixes #456 (#468).
+
+- **parser: fields inherited from `AbstractAPIKey` are known.** Models that extend
+  djangorestframework-api-key's `AbstractAPIKey` no longer get false `drift`
+  reports for its columns. Fixes #460 (#469).
+
+- **parser: `ColorField`, `MultiSelectField` and `AutoSlugField` are fields.**
+  The field classes from django-colorfield, django-multiselectfield and
+  django-autoslug / django-extensions were skipped, so `drift` reported their
+  columns as extra. Both parsers now know the three names. Fixes #459
+  (#472).
+
+- **parser: Wagtail's `ParentalKey` and `ParentalManyToManyField` are relations.**
+  Both come from django-modelcluster and subclass `ForeignKey` and
+  `ManyToManyField`, but the parser skipped them, so they were missing from the
+  model data and `cascade`, and `drift` reported them as extra fields. They are
+  now reported as the Django field they subclass, in both parsers. A
+  `ParentalKey` without `on_delete` defaults to `CASCADE`, as django-modelcluster
+  does. The Wagtail golden snapshot gains the one `ParentalKey` it was missing.
+  Fixes #458 (#471).
+
+## [0.22.8] - 2026-12-01
+
+> More third-party and GeoDjango fields are recognised.
+
+### Fixed
+
+- **More field types are recognised.** Models now include GeoDjango fields
+  imported by name (#464), django-annoying's `AutoOneToOneField` (#466),
+  Wagtail's `ParentalKey` and `ParentalManyToManyField` (#471), and
+  `ColorField`, `MultiSelectField` and `AutoSlugField` (#472). Relation
+  fields show their target, and a `ParentalKey` without `on_delete` counts
+  as `CASCADE`.
+
+## [py-1.18.7] - 2026-11-30
+
+> N+1s on inherited relations, and the child rows a delete takes along.
+
+### Fixed
+
+- **cascade: multi-table children are listed.** Deleting a parent row also
+  deletes its child rows, but `cascade` only read declared fields and missed
+  the `<parent>_ptr` link Django adds. Those children are now listed. Parents
+  with the same name in different apps are kept apart. Fixes #424 (#446).
+
+- **cascade: custom `on_delete` functions are listed for manual review.** A
+  relation with the project's own function, such as
+  `on_delete=keep_history`, was left out, so the delete could look isolated.
+  It is now in a `custom` group with the function's name, in the text, JSON
+  and MCP output, and `blast-radius` counts it. Fixes #425 (#445).
+
+- **parser: children of a model named like a framework class are kept.** A
+  class was dropped when all its bases had names such as `Response`, `View` or
+  `Form`, even if the base was a model in the workspace. Baserow's `GridView`,
+  `FormView` and `GalleryView` extend its own `View` model, so they were
+  missing and `drift` reported them as only in migrations. The base is now
+  followed through imports, and the class is kept when it leads to a model.
+  Classes that extend the framework's own `View` or `Response` still stay out
+  (#447).
+
+- **`suggest-indexes` honours the leftmost-prefix rule.** An index on
+  `(city, status, total)` already serves a filter on `city` and `status`, but
+  the existing-index check compared whole column sets, so the two-column index
+  was proposed anyway. Real projects hit this: Plane's
+  `unique_together = ["workspace", "user", "key", "deleted_at"]` still drew a
+  `["user", "workspace"]` suggestion, and BookWyrm's index on
+  `("local", "is_active", "last_active_date")` drew `["is_active", "local"]`.
+  The filter's columns are now compared against each existing index's leading
+  columns, in declared order. An index led by a column the filter never
+  mentions — `(total, city, status)` here — still does not count as covering
+  it, and single columns are still counted on their own. Fixes #426 (#444).
+
+- **parser: Django `ContextMixin` and `TemplateResponseMixin` are not models.**
+  A view such as `class BookPage(TemplateResponseMixin, ContextMixin)` was
+  listed as a model through the `*Mixin` suffix guess. Both names are now
+  non-model bases in the Python and TypeScript parsers. Fixes #430 (#441).
+
+- **nplusone: inherited relations count.** The schema only had fields a model
+  declares itself, so a `ForeignKey` from an abstract base, a multi-table
+  parent or a proxy's parent was taken for a plain field and its N+1 was
+  missed. In GeoNode, `layer.owner` in a loop over `Dataset` (a child of
+  `ResourceBase`) is reported again. Inherited plain fields are known too, so a
+  loop over an unknown model no longer takes them for relations (#442).
+
+- **nplusone: a `JSONField` is not a manager when the model is unknown.**
+  `row.payload.get(key, [])` got `prefetch_related("payload")`, with `high`
+  confidence when the model was a variable. A name that is a plain field on
+  every model that has it is now skipped here too (#442).
+
+- **suggest-indexes: inherited abstract Meta options.** Indexes, unique constraints
+  and `unique_together` inherited through an abstract model's Meta now suppress
+  redundant proposals. Plain child Meta classes reset inheritance; explicit Meta
+  inheritance follows Python's MRO. Own model metadata and JSON output
+  stay unchanged. Fixes #431 (#449).
+
+## [0.22.7] - 2026-11-30
+
+> Django view classes are no longer listed as models.
+
+### Fixed
+
+- **Views based on `ContextMixin` or `TemplateResponseMixin` are not
+  models.** A class such as
+  `class BookPage(TemplateResponseMixin, ContextMixin)` was listed as a
+  model because of its `*Mixin` bases. Fixes #430 (#441).
+
+## [py-1.18.6] - 2026-11-30
+
+> Fewer false alarms in migration-risk, nplusone and suggest-indexes.
+
+### Added
+
+- **Gemini CLI extension.** A `gemini-extension.json` at the repo root makes
+  `gemini extensions install https://github.com/FROWNINGdev/orm-lens` start the
+  MCP server through `uvx`, pointed at the open workspace, and lists the repo in
+  the Gemini CLI extension gallery (#422).
+
+- **Spanish rule index.** The queryset rules `DOL001` through `DOL008` now
+  have a partial-locale index in Spanish, linked from the Spanish README and
+  the complete rule reference. Its rows link to the English rule pages until
+  the Spanish pages exist. Refs #99 (#420).
+
+### Fixed
+
+- **nplusone: a date is not a relation when the model is a variable.** In
+  `for row in model.objects.all()` (or `cls.objects`), a name that is a plain
+  field on every model that has it, such as `row.created_on.isoformat()`, got
+  `select_related("created_on")`, which Django rejects. The check from #251 now
+  also runs when the loop's model isn't in the schema. Fixes #429 (#438).
+
+- **suggest-indexes: no plain index for a `JSONField`.** A lookup such as
+  `filter(result__status="done")` was cut down to `result`, and a
+  `models.Index(fields=["result"])` was proposed, alone or as part of a
+  composite. A plain B-tree index on the whole JSON value does not help a key
+  lookup, so JSON fields are now left out of proposals the way many-to-many
+  fields are. They still show up under the observed usage. Fixes #428 (#437).
+
+- **suggest-indexes: a descending field in an existing index counts.**
+  `models.Index(fields=["user", "-thread"])` already serves a filter on
+  `user` and `thread`, but the leading `-` kept it from matching, so the same
+  index was proposed again. The sort prefix is now dropped before comparing.
+  Fixes #427 (#436).
+
+- **nplusone: a rebound queryset keeps its `select_related`.** After
+  `slots = Slot.objects.select_related("room")`, the line
+  `slots = slots.order_by("id")` (or a `filter()` in an `if`, or
+  `for slot in slots.iterator()`) made the loop look like an unknown queryset
+  with nothing preloaded, so `room` was reported. The new calls now extend the
+  bound chain instead of replacing it. A rebound `Model.objects` queryset
+  without `select_related` is reported with `high` confidence, and a rebound
+  `self.get_queryset()` without a preload is still checked. Fixes #372 (#423).
+
+- Signal graph analysis keeps candidate source text instead of every file's AST
+  and skips parsing files without signal tokens, reducing memory use on large
+  workspaces without changing graph output. Fixes #409 (#417).
+- Custom session models on Django's `AbstractBaseSession` keep `session_key`,
+  `session_data` and `expire_date`, so `drift` no longer reports them as
+  dropped. Fixes #404 (#415).
+- Parser (`cli/orm_lens/parser.py`, `src/parser.ts`): skip functional
+  `models.Choices(...)`, `models.TextChoices(...)`, and
+  `models.IntegerChoices(...)` assignments inside model bodies so they are
+  not reported as undeclared/unmigrated columns. Fixes #406 (#410).
+- `migration-risk` only warns about a known varchar length change when the
+  column shrinks. Replay field lengths across migrations, include the old and
+  new lengths in narrowing warnings, and retain conservative warnings for
+  incomplete or replacement histories. Fixes #369 (#387).
+- `migration-risk` no longer reports `remove_field_still_referenced` when the
+  field was brought back in a later migration through
+  `SeparateDatabaseAndState(state_operations=[AddField(...)])`. Fixes #407
+  (#414).
+- Schema drift, migration risk, and dependency graphs read migrations that
+  use Python 3.14's unparenthesized exception types on older Python versions.
+  Fixes #400 (#419).
+- **parser: django-softdelete's `SoftDeleteModel` is a model root**
+  ([#402](https://github.com/FROWNINGdev/orm-lens/issues/402)).
+  A class built only on `SoftDeleteModel` was not read as a model, and models
+  with another base lost the `deleted_at`, `restored_at` and `transaction_id`
+  columns it adds, so `drift` reported them as stale or missing (#416).
+
+- **Docs: the Simplified Chinese DOL003, DOL004 and DOL007 pages follow the
+  English ones again.** DOL003 and DOL004 say they skip a flat
+  `values_list()` (#362), and DOL007 says a bare `.select_related()` covers
+  only the non-null foreign keys and one-to-one fields declared on the model
+  (#363). Refs #81 (#421).
+
+## [0.22.6] - 2026-11-30
+
+> Session model fields show up, and Choices enums are not fields.
+
+### Changed
+
+- Updated the diagram libraries: `@xyflow/react` 13.0.3 and `elkjs` 0.12.2
+  (#433, #434).
+
+### Fixed
+
+- **Custom session models show their inherited fields.** Models built on
+  Django's `AbstractBaseSession` now include `session_key`, `session_data`
+  and `expire_date`. Fixes #404 (#415).
+
+- **Functional `Choices` enums are not listed as fields.**
+  `models.Choices(...)`, `models.TextChoices(...)` and
+  `models.IntegerChoices(...)` assigned in a model body were read as
+  columns. Fixes #406 (#410).
+
+## [py-1.18.5] - 2026-11-29
+
+> GitLab Code Quality reports, and parser fixes from 24 real codebases.
 
 ### Added
 
@@ -30,6 +483,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. Refs #81 ([#361](https://github.com/FROWNINGdev/orm-lens/pull/361)).
 
 ### Fixed
+
+- **drift: multi-table inheritance through an abstract class keeps
+  `<parent>_ptr`.** For `Comment(BookStatus)`, where `BookStatus(Status)` is
+  abstract and `Status` is concrete, Django adds `status_ptr` to `Comment`,
+  but `drift` reported the migrated column as no longer declared. The
+  implicit parent link is now looked up through abstract classes, as it
+  already was through proxy models. Fixes #373 (#393).
+
+- **migration-risk: an explicit `None` reverse counts as no reverse.**
+  `RunPython(forward, None)`, `RunPython(forward, reverse_code=None)` and
+  `RunSQL(sql, reverse_sql=None)` are irreversible in Django, the same as
+  leaving the argument out, but `runpython_no_reverse` and
+  `runsql_no_reverse` only fired when it was missing. They now fire for a
+  literal `None` too (#395).
+
+- **Fields from common third-party packages are parsed.** A bare
+  `I18nCharField`/`I18nTextField` (django-i18nfield), `PhoneNumberField`
+  (django-phonenumber-field), `CountryField` (django-countries),
+  `VectorField`/`HalfVectorField`/`SparseVectorField` (pgvector) or
+  `SortedManyToManyField` (django-sortedm2m) was dropped from `describe`, `er`
+  and `drift`, because only names on a fixed list count as fields. They are on
+  the list now, and `SortedManyToManyField` is read as a many-to-many relation.
+  Fixes [#377](https://github.com/FROWNINGdev/orm-lens/issues/377) (#394).
+
+- **nplusone: a `GenericForeignKey` gets `prefetch_related`, not
+  `select_related`.** The parsers did not record
+  `content_object = GenericForeignKey(...)`, so a loop over a reverse manager
+  that read it was guessed to be a foreign key and the suggested
+  `.select_related("content_object")` raises `FieldError` in Django. The field
+  is now parsed (it shows in `describe` and `er`), `nplusone` suggests
+  `.prefetch_related("content_object")`, and `drift` and `migration-risk`
+  ignore it, since Django never writes it to a migration. Fixes #380 (#391).
+
+- **A method or property shadowing an abstract field is not treated as a column.**
+  Django skips copying an abstract base's field when the subclass body binds
+  that name itself, including a `def name` / `@property def name` override.
+  orm-lens still copied it, so `drift` reported "declared but never migrated"
+  and `migration-risk` rated the matching `RemoveField` as a critical
+  `remove_field_still_referenced`. Methods directly in the class body now hide
+  the inherited field like `name = None` does; `def __str__`, nested classes
+  and definitions inside an `if` block change nothing. Fixes
+  [#376](https://github.com/FROWNINGdev/orm-lens/issues/376) (#392).
+
+- **drift and migration-deps group migrations by the configured app label.**
+  Apps in folders with the same name but their own `AppConfig.label` (Ralph
+  keeps five `tests` apps) were merged into one app on the migration side,
+  while their models stayed apart, so `drift` reported conflicting
+  migrations and missing tables that do not exist. Migrations are now
+  grouped by the literal `AppConfig.label`, with the folder name as the
+  fallback, the way `migration-risk` already did. Fixes #308 (#325).
+
+- **cascade and `find_relations` resolve a bare `ForeignKey("Owner")` in the
+  declaring app.** A relation string without an app label matched every
+  model of that name in the workspace, so `cascade_preview` and the MCP
+  `find_relations` tool counted `crm.Owner` as a target of `shop.Store`,
+  which points at `shop.Owner`. A bare name now resolves against the
+  declaring model's app, as in Django. Fixes #299 (#314).
+
+- **nplusone skips model internals in loops over an unknown model.** When the
+  loop model could not be resolved (a reverse manager or a many-to-many
+  queryset), reads of `_meta`, `_state`, `_prefetched_objects_cache` or a
+  dunder such as `__class__` were taken for relations and gave suggestions
+  like `.select_related("_meta")` or `.select_related("")`. They are skipped
+  now. Fixes #374 (#389).
+
+- **Signal names drop the non-package `src.` prefix in a src layout.** A
+  project that keeps its packages under `src/` (pretalx, for example) had
+  every handler and custom signal named `src.pretalx...`, which is not
+  importable and does not match the names in the code. The module path now
+  starts at the topmost directory that is a package, so
+  `src/shop/receivers.py` becomes `shop.receivers`. File locations are
+  unchanged. Fixes #378 (#385).
+
+- **Test classes named like models are not models.** A class such as
+  `class Book(TestCase)` was kept as a second, empty `Book` model because
+  model detection matched the class name, not its bases. `list` showed both,
+  and `drift` compared migrations with the empty test class, producing a
+  blocking "declared, but no migration creates it" for BookWyrm's test
+  classes. Test-case bases (`TestCase`, `TransactionTestCase`,
+  `SimpleTestCase`, `LiveServerTestCase`, DRF `APITestCase`, and project
+  `*TestCase` bases) are now treated as non-model tails. Fixes #371 (#384).
+
+- **migration-risk lowers the confidence of `AddField` findings with unpacked
+  field options.** When `**options` may supply `null=True` or a default,
+  `add_field_not_null_no_default` reports `warning/low` and explains which
+  option is uncertain. Fixes #375 (#383).
 
 - **drift sees the columns of treebeard and tree-queries bases.** A model on
   `treebeard`'s `MP_Node` or `NS_Node`, or on `tree_queries`' `TreeNode`,
@@ -93,11 +632,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Found in the review of
   [#361](https://github.com/FROWNINGdev/orm-lens/pull/361) ([#362](https://github.com/FROWNINGdev/orm-lens/pull/362)).
 
-## [0.22.5] - 2026-11-27
+## [0.22.5] - 2026-11-29
 
-> Quick fixes for count() comparisons keep the whole queryset chain.
+> Quick fixes keep the whole queryset chain; more fields in the ER view.
 
 ### Fixed
+
+- **`GenericForeignKey` and common third-party fields show up.** The
+  sidebar, hover cards and ER view dropped `content_object =
+  GenericForeignKey(...)` and fields from django-i18nfield,
+  django-phonenumber-field, django-countries, pgvector and django-sortedm2m
+  (`SortedManyToManyField` is read as a many-to-many relation). The factory
+  generator writes no provider for a `GenericForeignKey`, which has no
+  column of its own. Fixes #380, refs #377 (#391, #396).
 
 - **DOL001-DOL004 rewrite the whole queryset chain, and DOL003/DOL004 skip a
   flat `values_list()`.** In

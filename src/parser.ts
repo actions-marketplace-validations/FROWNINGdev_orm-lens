@@ -24,6 +24,14 @@ const TREE_FIELD_ALIASES: Record<string, RelationKind> = {
   TreeForeignKey: 'ForeignKey',
   TreeOneToOneField: 'OneToOneField',
   TreeManyToManyField: 'ManyToManyField',
+  // django-sortedm2m: a ManyToManyField with an ordered through table.
+  SortedManyToManyField: 'ManyToManyField',
+  // django-modelcluster (Wagtail): subclasses of ForeignKey / ManyToManyField.
+  ParentalKey: 'ForeignKey',
+  ParentalManyToManyField: 'ManyToManyField',
+  // django-annoying: a OneToOneField that creates the related row on first
+  // access. Baserow ships its own field of the same name.
+  AutoOneToOneField: 'OneToOneField',
 };
 
 const USER_BASE_MARKERS = new Set(['AbstractUser', 'AbstractBaseUser']);
@@ -81,20 +89,22 @@ export function resolveRelatedTail(
  * recognised. Mirrors `_looks_like_model` in cli/orm_lens/parser.py.
  */
 const NON_MODEL_TAIL =
-  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command)$/;
+  /^(ModelAdmin|ModelForm|ModelSerializer|ModelChoiceField|ModelMultipleChoiceField|Serializer|Form|Admin|View|ViewSet|Manager|QuerySet|Config|AppConfig|Response|Handler|Middleware|Backend|Command|ContextMixin|TemplateResponseMixin|\w*TestCase)$/;
 
 export function looksLikeModel(baseClasses: string[]): boolean {
+  // An excluded name only beats the Mixin / Abstract* guesses; it must not
+  // beat a real model base such as models.Model.
+  const excluded = baseClasses.some((b) => NON_MODEL_TAIL.test(b.split('.').pop() ?? ''));
   for (const b of baseClasses) {
     const tail = b.split('.').pop() ?? '';
     if (NON_MODEL_TAIL.test(tail)) return false;
     if (
       /models\.Model$/.test(b) ||
-      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail) ||
-      /^Abstract[A-Z]/.test(tail) ||
-      /Mixin$/.test(tail)
+      /^(Model|AbstractModel|AbstractBaseModel|TimeStampedModel|PolymorphicModel|MPTTModel)$/.test(tail)
     ) {
       return true;
     }
+    if (!excluded && (/^Abstract[A-Z]/.test(tail) || /Mixin$/.test(tail))) return true;
   }
   return false;
 }
@@ -153,9 +163,10 @@ function detectClassIndent(lines: string[], classLineIdx: number): number {
   return 4;
 }
 
-// `models.Manager()` and `models.QuerySet()` declare managers, not columns.
-// FIELD_RE matches any `models.<Name>(`, so skip these in the model body.
-const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet']);
+// `models.Manager()`, `models.QuerySet()`, and functional `models.*Choices()`
+// declare managers or choices enums, not columns. FIELD_RE matches any
+// `models.<Name>(`, so skip these in the model body.
+const NOT_A_FIELD_TYPES = new Set(['Manager', 'QuerySet', 'Choices', 'TextChoices', 'IntegerChoices']);
 
 const BARE_FIELD_TYPES = [
   'CharField', 'TextField', 'SlugField', 'EmailField', 'URLField', 'UUIDField',
@@ -170,18 +181,81 @@ const BARE_FIELD_TYPES = [
   'IntegerRangeField', 'BigIntegerRangeField', 'DecimalRangeField',
   'DateRangeField', 'DateTimeRangeField',
   'CICharField', 'CIEmailField', 'CITextField',
+  'GeometryField', 'PointField', 'LineStringField', 'PolygonField',
+  'MultiPointField', 'MultiLineStringField', 'MultiPolygonField',
+  'GeometryCollectionField', 'RasterField',
   'FileField', 'ImageField', 'FilePathField',
   'GenericIPAddressField',
   'AutoField', 'BigAutoField', 'SmallAutoField',
   'ForeignKey', 'OneToOneField', 'ManyToManyField',
   'TaggableManager',
+  'GenericForeignKey',
   'TreeForeignKey', 'TreeOneToOneField', 'TreeManyToManyField',
+  // Field classes from common third-party packages (issue #377). They live
+  // in site-packages, which the scanner never reads, so the name has to be
+  // known here. Mirrors BARE_FIELD_TYPES in cli/orm_lens/parser.py.
+  'I18nCharField', 'I18nTextField', // django-i18nfield
+  'SortedManyToManyField', // django-sortedm2m
+  'ParentalKey', 'ParentalManyToManyField', // django-modelcluster (Wagtail)
+  'AutoOneToOneField', // django-annoying
+  'PhoneNumberField', // django-phonenumber-field
+  'CountryField', // django-countries
+  'VectorField', 'HalfVectorField', 'SparseVectorField', // pgvector
+  'ColorField', // django-colorfield
+  'MultiSelectField', // django-multiselectfield
+  'AutoSlugField', // django-autoslug, django-extensions
 ].join('|');
 
 const BARE_FIELD_NAMES = new Set(BARE_FIELD_TYPES.split('|'));
 const FIELD_IMPORT_RE =
   /^from\s+(?:django\.db\.models(?:\.[\w.]+)?|django\.contrib\.postgres\.(?:fields(?:\.[\w.]+)?|search))\s+import\s+/;
 const IMPORT_ALIAS_RE = /^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$/;
+// The bare callee of a `name = cast(...)` assignment, read from the assignment
+// RHS. A `#` inside a quoted annotation (e.g. `Annotated[str, "# x"]`) is not
+// treated as a comment, while a `#` starting a real trailing comment still
+// stops the scan — a `cast(...)` inside a comment is never matched.
+// Deliberately does not match `typing.cast(...)` — a qualified call cannot be
+// a field alias — so a real removal (`username = cast(Any, None)`) stays a
+// removal even when a field class happens to be imported as `cast` elsewhere
+// in the file. A linear scan replaces a regex because overlapping string
+// alternatives (`"""..."""` vs. `"..."`) allow catastrophic backtracking on
+// adjacent quotes, stalling the scan; the scanner consumes each quoted string
+// through its first unescaped closing delimiter, atomically.
+function findCastCallee(line: string): string | null {
+  let i = 0;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === '#' || c === '\n') return null; // comment / end of line
+    if (c === '"' || c === "'") {
+      const q = c;
+      const triple = line.startsWith(q + q + q, i);
+      let j = i + (triple ? 3 : 1);
+      while (j < line.length) {
+        if (line[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (triple ? line.startsWith(q + q + q, j) : line[j] === q) {
+          j += triple ? 3 : 1;
+          break;
+        }
+        j++;
+      }
+      i = j;
+      continue;
+    }
+    if (c === '=') {
+      const m = line
+        .slice(i + 1)
+        .match(/^\s*([A-Za-z_]\w*)\s*\([^()]*,\s*None\s*\)/);
+      if (m) return m[1];
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
 
 function linesInsideStrings(lines: string[]): Set<number> {
   const inside = new Set<number>();
@@ -205,8 +279,8 @@ function linesInsideStrings(lines: string[]): Set<number> {
   return inside;
 }
 
-function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<string, string> {
-  const aliases = new Map<string, string>();
+function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<string, { type: string; line: number }> {
+  const aliases = new Map<string, { type: string; line: number }>();
   for (let i = 0; i < lines.length; i++) {
     if (insideStrings.has(i)) continue;
     const line = lines[i];
@@ -222,7 +296,7 @@ function fieldImportAliases(lines: string[], insideStrings: Set<number>): Map<st
     }
     for (const name of names.split(',')) {
       const alias = name.trim().match(IMPORT_ALIAS_RE);
-      if (alias && BARE_FIELD_NAMES.has(alias[1])) aliases.set(alias[2], alias[1]);
+      if (alias && BARE_FIELD_NAMES.has(alias[1])) aliases.set(alias[2], { type: alias[1], line: i });
     }
   }
   return aliases;
@@ -252,9 +326,10 @@ function buildBodyRegexes(indent: number) {
     ALIASED_FIELD_RE: new RegExp(
       `^${w}([a-zA-Z_][a-zA-Z0-9_]*)${ann}\\s*=\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(`
     ),
-    // `a = None` or chained `a = b = None`; group 1 holds the targets.
+    // `a = None`, chained `a = b = None` or `a = cast(Any, None)`;
+    // group 1 holds the targets.
     REMOVED_RE: new RegExp(
-      `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*None\\s*(?:#.*)?$`
+      `^${w}([a-zA-Z_][a-zA-Z0-9_]*(?:\\s*=\\s*[a-zA-Z_][a-zA-Z0-9_]*)*)${ann}\\s*=\\s*(?:None|(?:typing\\.)?cast\\([^()]*,\\s*None\\))\\s*(?:#.*)?$`
     ),
     META_START_RE: new RegExp(`^${w}class\\s+Meta\\s*(?:\\([^)]*\\))?\\s*:`),
     META_ITEM_RE: new RegExp(
@@ -311,6 +386,50 @@ function extractOnDelete(
   if (p) return p[1];
   if (/^\s*[^,=()[\]]+,\s*(?:[\w.]+\.)?SET\s*\(/.test(argsBlock)) return 'SET';
   return undefined;
+}
+
+/** True when the call passes `on_delete`, by keyword or in positional slot 1.
+ * Presence is separate from readability: `on_delete=policies["x"]` is present
+ * even though `extractOnDelete` cannot name it. */
+function hasOnDeleteArg(argsBlock: string, positional = true): boolean {
+  if (/\bon_delete\s*=/.test(argsBlock)) return true;
+  if (!positional) return false;
+  // Split on top-level commas, dropping comments but keeping quoted text.
+  const parts = [''];
+  let depth = 0;
+  let quote = '';
+  for (let k = 0; k < argsBlock.length; ) {
+    const ch = argsBlock[k];
+    let step = 1;
+    if (quote) {
+      if (ch === '\\') step = 2;
+      else if (argsBlock.startsWith(quote, k)) {
+        step = quote.length;
+        quote = '';
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = argsBlock.startsWith(ch.repeat(3), k) ? ch.repeat(3) : ch;
+      step = quote.length;
+    } else if (ch === '#') {
+      const eol = argsBlock.indexOf('\n', k);
+      k = eol === -1 ? argsBlock.length : eol;
+      continue;
+    } else if ('([{'.includes(ch)) {
+      depth++;
+    } else if (')]}'.includes(ch)) {
+      depth--;
+    } else if (ch === ',' && depth === 0) {
+      parts.push('');
+      k++;
+      continue;
+    }
+    parts[parts.length - 1] += argsBlock.slice(k, k + step);
+    k += step;
+  }
+  const positionalArgs = parts.filter(
+    (part) => part.trim() && !/^\s*(?:\*|\w+\s*=(?!=))/.test(part)
+  );
+  return positionalArgs.length >= 2;
 }
 
 function extractRelatedName(argsBlock: string): string | undefined {
@@ -377,6 +496,16 @@ function readBalancedArgs(lines: string[], startIdx: number): {
   return { argsBlock: parts.join(''), endIdx: lines.length - 1 };
 }
 
+const polymorphicBases = new WeakMap<ParsedModel, ReadonlySet<string>>();
+
+function isPolymorphicImport(base: string, imports: Map<string, ImportTarget>): boolean {
+  const [head, ...tail] = base.split('.');
+  const target = imports.get(head);
+  if (!target) return false;
+  const qualified = [target.module, target.name, ...tail].filter(Boolean).join('.');
+  return qualified === 'polymorphic.models.PolymorphicModel';
+}
+
 /**
  * Pass 1 only: collect every class definition (name, bases, fields, Meta).
  *
@@ -401,6 +530,9 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
     .map((l) => l.replace(/\t/g, '    '));
   const insideStrings = linesInsideStrings(lines);
   const fieldAliases = fieldImportAliases(lines, insideStrings);
+  const imports = content.includes('polymorphic')
+    ? parseImports(lines.map((line, i) => insideStrings.has(i) ? '' : line).join('\n'))
+    : undefined;
   const models: ParsedModel[] = [];
   const parent = path.basename(path.dirname(filePath));
   const appName =
@@ -442,6 +574,11 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
       meta: {},
       baseClasses,
     };
+
+    if (imports) {
+      const bases = baseClasses.filter((base) => isPolymorphicImport(base, imports));
+      if (bases.length) polymorphicBases.set(model, new Set(bases));
+    }
 
     const indent = detectClassIndent(lines, classHeaderEnd);
     const {
@@ -496,14 +633,84 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
 
       const removed = innerLine.match(REMOVED_RE);
       if (removed) {
-        // `name = None` drops a field inherited from an abstract base.
-        (model.removedFields ??= []).push(...removed[1].split(/\s*=\s*/));
-        j++;
-        continue;
+        // `name = None` drops a field inherited from an abstract base. But a
+        // `cast(...)` whose callee is a field class imported under that name
+        // (`from django.db.models import CharField as cast`) is an aliased
+        // field declaration, not a removal — let the alias branch parse it.
+        const castCallee = findCastCallee(innerLine);
+        // Only a field alias bound before this assignment can make the call a
+        // declaration; an import after the class is not in scope yet (#497).
+        const castAlias = castCallee ? fieldAliases.get(castCallee) : undefined;
+        if (!castCallee || !castAlias || castAlias.line > j) {
+          (model.removedFields ??= []).push(...removed[1].split(/\s*=\s*/));
+          j++;
+          continue;
+        }
+        // `cast` is a field class imported as an alias and bound before this
+        // assignment, so the line declares a field, not a removal. The
+        // single-target alias branch below cannot parse a chained assignment
+        // (`a = b = cast(...)`), so record each chained target as a declared
+        // field of the aliased type.
+        const chainedTargets = removed[1].split(/\s*=\s*/);
+        if (chainedTargets.length > 1) {
+          const { argsBlock, endIdx } = readBalancedArgs(lines, j);
+          const argsInner = argsBlock.slice(0, -1);
+          const fieldType = castAlias.type;
+          if (NOT_A_FIELD_TYPES.has(fieldType)) {
+            j = endIdx + 1;
+            continue;
+          }
+          const relationKind =
+            fieldType === 'TaggableManager'
+              ? 'ManyToManyField'
+              : TREE_FIELD_ALIASES[fieldType] ??
+                (RELATION_TYPES.includes(fieldType as RelationKind)
+                  ? (fieldType as RelationKind)
+                  : undefined);
+          const isRel = relationKind !== undefined;
+          const baseField: ParsedField = {
+            name: chainedTargets[0],
+            type: fieldType,
+            args: argsInner.trim(),
+            isRelation: isRel,
+            lineNumber: j,
+          };
+          if (isRel) {
+            baseField.relationKind = relationKind;
+            baseField.relatedModel =
+              fieldType === 'TaggableManager'
+                ? 'taggit.Tag'
+                : extractRelated(argsInner);
+            const positionalOnDelete = relationKind !== 'ManyToManyField';
+            const onDelete =
+              extractOnDelete(argsInner, positionalOnDelete) ||
+              (fieldType === 'ParentalKey' &&
+              !hasOnDeleteArg(argsInner, positionalOnDelete)
+                ? 'CASCADE'
+                : undefined);
+            if (onDelete) baseField.onDelete = onDelete;
+            const relatedName = extractRelatedName(argsInner);
+            if (relatedName) baseField.relatedName = relatedName;
+            if (relationKind === 'ManyToManyField') {
+              const throughModel = extractThroughModel(argsInner);
+              if (throughModel) {
+                baseField.throughModel = throughModel;
+              } else if (fieldType === 'TaggableManager') {
+                baseField.throughModel = 'taggit.TaggedItem';
+              }
+            }
+          }
+          model.fields.push(baseField);
+          for (let t = 1; t < chainedTargets.length; t++) {
+            model.fields.push({ ...baseField, name: chainedTargets[t] });
+          }
+          j = endIdx + 1;
+          continue;
+        }
       }
 
       const aliasMatch = fieldAliases.size ? innerLine.match(ALIASED_FIELD_RE) : null;
-      const aliasedType = aliasMatch && fieldAliases.get(aliasMatch[2]);
+      const aliasedType = aliasMatch && fieldAliases.get(aliasMatch[2])?.type;
       const fieldMatch = aliasedType
         ? aliasMatch
         : innerLine.match(FIELD_RE) ?? innerLine.match(BARE_FIELD_RE);
@@ -537,10 +744,13 @@ export function collectDefs(filePath: string, content: string): ParsedModel[] {
             fieldType === 'TaggableManager'
               ? 'taggit.Tag'
               : extractRelated(argsInner);
-          const onDelete = extractOnDelete(
-            argsInner,
-            relationKind !== 'ManyToManyField'
-          );
+          const positionalOnDelete = relationKind !== 'ManyToManyField';
+          const onDelete =
+            extractOnDelete(argsInner, positionalOnDelete) ||
+            (fieldType === 'ParentalKey' &&
+            !hasOnDeleteArg(argsInner, positionalOnDelete)
+              ? 'CASCADE'
+              : undefined);
           if (onDelete) field.onDelete = onDelete;
           const relatedName = extractRelatedName(argsInner);
           if (relatedName) field.relatedName = relatedName;
@@ -598,6 +808,20 @@ const authM2m = (name: string, target: string): ParsedField => ({
   inheritedFrom: 'PermissionsMixin',
 });
 
+const POLYMORPHIC_CTYPE: ParsedField = {
+  name: 'polymorphic_ctype',
+  type: 'ForeignKey',
+  args: '"contenttypes.ContentType", null=True, editable=False, ' +
+    'on_delete=models.CASCADE, related_name="polymorphic_%(app_label)s.%(class)s_set+"',
+  isRelation: true,
+  lineNumber: 0,
+  relatedModel: 'contenttypes.ContentType',
+  relationKind: 'ForeignKey',
+  relatedName: 'polymorphic_%(app_label)s.%(class)s_set+',
+  onDelete: 'CASCADE',
+  inheritedFrom: 'PolymorphicModel',
+};
+
 const ABSTRACT_BASE_USER = [
   djangoField('password', 'CharField', 'max_length=128', 'AbstractBaseUser'),
   djangoField('last_login', 'DateTimeField', 'blank=True, null=True', 'AbstractBaseUser'),
@@ -609,7 +833,7 @@ const PERMISSIONS_MIXIN = [
 ];
 
 /**
- * Fields of `django.contrib.auth`'s abstract bases, which live in
+ * Fields of Django's auth and session abstract bases, which live in
  * site-packages where a workspace scan never looks. `is_active` on
  * `AbstractBaseUser` is a plain class attribute, not a field.
  * `TimeStampedModel` declares `created` and `modified` in both
@@ -626,6 +850,14 @@ const DJANGO_ABSTRACT_BASES = new Map<string, readonly ParsedField[]>([
     ],
   ],
   ['AbstractBaseUser', ABSTRACT_BASE_USER],
+  [
+    'AbstractBaseSession',
+    [
+      djangoField('session_key', 'CharField', 'max_length=40, primary_key=True', 'AbstractBaseSession'),
+      djangoField('session_data', 'TextField', '', 'AbstractBaseSession'),
+      djangoField('expire_date', 'DateTimeField', 'db_index=True', 'AbstractBaseSession'),
+    ],
+  ],
   ['PermissionsMixin', PERMISSIONS_MIXIN],
   [
     'AbstractUser',
@@ -671,7 +903,9 @@ function abstractBasesFields(
     if (stack.includes(tail)) continue;
     const parent = byName.get(tail);
     let contributed: ParsedField[];
-    if (!parent) {
+    if (polymorphicBases.get(model)?.has(base) && parent?.filePath !== model.filePath) {
+      contributed = [{ ...POLYMORPHIC_CTYPE }];
+    } else if (!parent) {
       contributed = (DJANGO_ABSTRACT_BASES.get(tail) ?? []).map((f) => ({ ...f }));
     } else if (parent === model || !isAbstract(parent)) {
       continue;
@@ -732,7 +966,7 @@ function attachInheritedFields(allDefs: ParsedModel[]): void {
 export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
   attachInheritedFields(allDefs);
   const isModelName = new Set(
-    allDefs.filter((m) => looksLikeModel(m.baseClasses)).map((m) => m.name)
+    allDefs.filter((m) => looksLikeModel(m.baseClasses) || polymorphicBases.has(m)).map((m) => m.name)
   );
   let changed = true;
   while (changed) {
@@ -748,7 +982,13 @@ export function resolveAndFilter(allDefs: ParsedModel[]): ParsedModel[] {
       }
     }
   }
-  return allDefs.filter((m) => isModelName.has(m.name) && !isAbstract(m));
+  return allDefs.filter(
+    (m) =>
+      m.baseClasses.length > 0 &&
+      !(m.baseClasses.length === 1 && m.baseClasses[0] === 'object') &&
+      isModelName.has(m.name) &&
+      !isAbstract(m)
+  );
 }
 
 /**
@@ -763,14 +1003,43 @@ export function parseModelsFile(filePath: string, content: string): ParsedModel[
   return resolveAndFilter(collectDefs(filePath, content));
 }
 
+function isAppDir(dir: string): boolean {
+  try {
+    if (fs.statSync(path.join(dir, 'migrations')).isDirectory()) return true;
+  } catch {
+    // No migrations directory; apps.py is the other Django app marker.
+  }
+  return fs.existsSync(path.join(dir, 'apps.py'));
+}
+
+function modelsParent(fsPath: string): string | null {
+  let current = path.dirname(fsPath);
+  for (;;) {
+    if (path.basename(current) === 'models') return path.dirname(current);
+    const up = path.dirname(current);
+    // Stop at the first directory that is not a package. Another folder named
+    // models/ higher in the tree must not merge unrelated apps.
+    if (up === current || !fs.existsSync(path.join(current, '__init__.py'))) return null;
+    current = up;
+  }
+}
+
 function appDirFor(fsPath: string): { dir: string; name: string } {
   const parent = path.dirname(fsPath);
-  const parentName = path.basename(parent);
-  if (parentName === 'models') {
-    const grand = path.dirname(parent);
-    return { dir: grand, name: path.basename(grand) };
+  const start = path.basename(parent) === 'models' ? path.dirname(parent) : parent;
+  // Match the CLI's _app_dir_for: prefer an app marker found walking up, but
+  // fall back to the directory above the enclosing models/ package so nested
+  // modules stay with their siblings even without apps.py or migrations/.
+  const fallback = modelsParent(fsPath) ?? start;
+  let current = start;
+  while (!isAppDir(current)) {
+    const up = path.dirname(current);
+    if (up === current || !fs.existsSync(path.join(up, '__init__.py'))) {
+      return { dir: fallback, name: path.basename(fallback) };
+    }
+    current = up;
   }
-  return { dir: parent, name: parentName };
+  return { dir: current, name: path.basename(current) };
 }
 
 // Convert a "**/name/**" style glob prefix/segment into a simple test.
@@ -864,8 +1133,12 @@ function walkForModels(root: string, isExcluded: (rel: string) => boolean): stri
         results.push(full);
         continue;
       }
-      // models/<something>.py — the split-package layout.
-      if (path.basename(dir) === 'models' && entry.name.endsWith('.py')) {
+      // Any module below a models/ folder is a model source, not just its
+      // direct children: PostHog keeps models in models/team/team.py. Include
+      // the root's own name so a workspace opened at models/ keeps its files.
+      const relParts = rel.split('/').filter(Boolean);
+      const dirParts = [path.basename(root), ...relParts.slice(0, -1)];
+      if (dirParts.includes('models') && entry.name.endsWith('.py')) {
         results.push(full);
       }
     }
@@ -1058,20 +1331,26 @@ export async function scanWorkspace(
   // Primary path: ask VS Code's file index. Fast when it's warm, honours
   // user files.exclude, works for multi-root workspaces.
   const results = await Promise.all(
-    folders.flatMap((folder) => [
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '{models,abstract_models}.py'),
-        excludePattern
-      ),
-      vscode.workspace.findFiles(
-        new vscode.RelativePattern(folder, '**/models/*.py'),
-        excludePattern
-      ),
-    ])
+    folders.flatMap((folder) => {
+      const patterns = [
+        '**/{models,abstract_models}.py',
+        '{models,abstract_models}.py',
+        '**/models/*.py',
+        '**/models/**/*.py',
+      ];
+      // RelativePattern matches below its base. A workspace opened at the
+      // models/ folder has no "models" segment under it, so nested modules
+      // also need a plain recursive query.
+      if (path.basename(folder.uri.fsPath) === 'models') {
+        patterns.push('**/*.py');
+      }
+      return patterns.map((pattern) =>
+        vscode.workspace.findFiles(
+          new vscode.RelativePattern(folder, pattern),
+          excludePattern
+        )
+      );
+    })
   );
   const seen = new Set<string>();
   const uris: vscode.Uri[] = [];

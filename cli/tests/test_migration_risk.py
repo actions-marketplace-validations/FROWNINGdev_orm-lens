@@ -524,6 +524,232 @@ class AddIndexTest(unittest.TestCase):
 
 
 class AlterFieldTest(unittest.TestCase):
+    def _length_history(self, operations: list[list[str]]) -> list[MigrationRisk]:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            for index, ops in enumerate(operations):
+                name = f"{index + 1:04d}_step"
+                dependencies = [] if index == 0 else [("orders", f"{index:04d}_step")]
+                _write(
+                    app, name,
+                    "from django.db import migrations, models\n"
+                    "class Migration(migrations.Migration):\n"
+                    f"    dependencies = {dependencies!r}\n"
+                    f"    operations = [{', '.join(ops)}]\n",
+                )
+            return _by_rule(
+                analyze_migration_risks(tmp, current_schema=_empty_schema())
+            ).get("alter_field_char_length", [])
+
+    def test_replayed_char_lengths_only_warn_on_shrink(self) -> None:
+        findings = self._length_history([
+            ["migrations.CreateModel(name='Order', fields=[('code', models.CharField(max_length=255))])"],
+            ["migrations.AlterField('order', 'code', models.CharField(max_length=255, unique=True))"],
+            ["migrations.AlterField('order', 'code', models.CharField(max_length=300))"],
+            ["migrations.AlterField('order', 'code', models.CharField(max_length=100))"],
+        ])
+        self.assertEqual([f.migration for f in findings], ["0004_step"])
+        self.assertIn("300 → 100", findings[0].description)
+
+    def test_effective_operations_binding_drives_length_history(self) -> None:
+        cases = [
+            (
+                "operations = [migrations.AlterField('order', 'code', models.CharField(max_length=50))]"
+                "\n    operations = []",
+                75, "100 → 75",
+            ),
+            (
+                "operations: list = [migrations.AlterField('order', 'code', models.CharField(max_length=300))]",
+                200, "300 → 200",
+            ),
+            (
+                "operations = [migrations.AlterField('order', 'code', models.CharField(max_length=300))]"
+                "\n    operations: list",
+                200, "300 → 200",
+            ),
+        ]
+        for middle, target, change in cases:
+            with self.subTest(binding=middle), TemporaryDirectory() as tmp:
+                app = Path(tmp) / "orders"
+                bindings = [
+                    "operations = [migrations.CreateModel(name='Order', "
+                    "fields=[('code', models.CharField(max_length=100))])]",
+                    middle,
+                    "operations = [migrations.AlterField('order', 'code', "
+                    f"models.CharField(max_length={target}))]",
+                ]
+                for index, binding in enumerate(bindings):
+                    dependencies = [] if index == 0 else [("orders", f"{index:04d}_step")]
+                    _write(
+                        app, f"{index + 1:04d}_step",
+                        "from django.db import migrations, models\n"
+                        "class Migration(migrations.Migration):\n"
+                        f"    dependencies = {dependencies!r}\n    {binding}\n",
+                    )
+                findings = _by_rule(
+                    analyze_migration_risks(tmp, current_schema=_empty_schema())
+                ).get("alter_field_char_length", [])
+                self.assertEqual([f.migration for f in findings], ["0003_step"])
+                self.assertIn(change, findings[0].description)
+
+    def test_operations_concatenation_preserves_prior_narrowing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app, "0001_initial",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = []\n"
+                "    operations = [migrations.CreateModel(name='Order', fields=["
+                "('code', models.CharField(max_length=100)), ('old', models.TextField())])]\n",
+            )
+            _write(
+                app, "0002_extend",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = [('orders', '0001_initial')]\n"
+                "    operations = [migrations.AlterField('order', 'code', models.CharField(max_length=50))]\n"
+                "    operations = operations + [migrations.RemoveField('order', 'old')]\n",
+            )
+            findings = _by_rule(
+                analyze_migration_risks(tmp, current_schema=_empty_schema())
+            ).get("alter_field_char_length", [])
+            self.assertEqual([f.migration for f in findings], ["0002_extend"])
+            self.assertIn("100 → 50", findings[0].description)
+
+    def test_lengths_follow_field_and_model_lifecycle(self) -> None:
+        findings = self._length_history([
+            ["migrations.CreateModel(name='Order', fields=[])"],
+            [
+                "migrations.AddField('order', 'code', models.SlugField(max_length=255))",
+                "migrations.RenameField('order', 'code', 'slug')",
+                "migrations.RenameModel('Order', 'Purchase')",
+                "migrations.AlterField('purchase', 'slug', models.SlugField(max_length=255))",
+                "migrations.RemoveField('purchase', 'slug')",
+                "migrations.AddField('purchase', 'slug', models.SlugField(max_length=20))",
+                "migrations.AlterField('purchase', 'slug', models.SlugField(max_length=30))",
+                "migrations.AlterField('purchase', 'slug', models.SlugField(max_length=10))",
+                "migrations.DeleteModel('Purchase')",
+                "migrations.CreateModel(name='Purchase', fields=[('slug', models.SlugField(max_length=5))])",
+                "migrations.AlterField('purchase', 'slug', models.SlugField(max_length=10))",
+            ],
+        ])
+        self.assertEqual(len(findings), 1)
+        self.assertIn("30 → 10", findings[0].description)
+
+    def test_unreadable_length_discards_previous_length(self) -> None:
+        findings = self._length_history([
+            ["migrations.CreateModel(name='Order', fields=[('code', models.CharField(max_length=255))])"],
+            ["migrations.AlterField('order', 'code', models.CharField(max_length=UNKNOWN))"],
+            ["migrations.AlterField('order', 'code', models.CharField(max_length=255))"],
+        ])
+        self.assertEqual([f.migration for f in findings], ["0003_step"])
+        self.assertIn("if this narrows", findings[0].description)
+
+    def test_missing_migration_keeps_previous_length_unknown(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            _write(
+                app, "0001_initial",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = []\n"
+                "    operations = [migrations.CreateModel(name='Order', "
+                "fields=[('code', models.CharField(max_length=255))])]\n",
+            )
+            _write(
+                app, "0003_alter",
+                "from django.db import migrations, models\n"
+                "class Migration(migrations.Migration):\n"
+                "    dependencies = [('orders', '0002_unavailable')]\n"
+                "    operations = [migrations.AlterField('order', 'code', "
+                "models.CharField(max_length=300))]\n",
+            )
+            findings = _by_rule(analyze_migration_risks(tmp, current_schema={}))
+            self.assertIn("alter_field_char_length", findings)
+
+    def test_squash_does_not_hide_original_narrowing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            app = Path(tmp) / "orders"
+            for name, length, dependencies, replaces in [
+                ("0001_initial", 255, [], []),
+                ("0002_shrink", 200, [("orders", "0001_initial")], []),
+                ("0003_shrink", 100, [("orders", "0002_shrink")], []),
+                ("0001_squashed_0003", 100, [], [
+                    ("orders", "0001_initial"), ("orders", "0002_shrink"),
+                    ("orders", "0003_shrink"),
+                ]),
+            ]:
+                field = f"models.CharField(max_length={length})"
+                op = (
+                    f"migrations.CreateModel(name='Order', fields=[('code', {field})])"
+                    if name.startswith("0001")
+                    else f"migrations.AlterField('order', 'code', {field})"
+                )
+                _write(
+                    app, name,
+                    "from django.db import migrations, models\n"
+                    "class Migration(migrations.Migration):\n"
+                    f"    dependencies = {dependencies!r}\n"
+                    f"    replaces = {replaces!r}\n"
+                    f"    operations = [{op}]\n",
+                )
+            findings = _by_rule(analyze_migration_risks(tmp, current_schema={}))
+            self.assertEqual(
+                [f.migration for f in findings["alter_field_char_length"]],
+                ["0002_shrink", "0003_shrink"],
+            )
+
+    def test_opaque_operations_invalidate_lengths_until_reestablished(self) -> None:
+        for operations in (
+            "[WIDEN]",
+            "make_operations()",
+            "[CustomAlterField('order', 'code', models.CharField(max_length=300))]",
+            "[migrations.RunSQL('ALTER TABLE orders_order ALTER COLUMN code TYPE varchar(300)', state_operations=[WIDEN])]",
+            "[migrations.AlterField(model_name=MODEL_NAME, name=FIELD_NAME, field=models.CharField(max_length=300))]",
+        ):
+            with self.subTest(operations=operations), TemporaryDirectory() as tmp:
+                app = Path(tmp) / "orders"
+                _write(
+                    app, "0001_initial",
+                    "from django.db import migrations, models\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = []\n"
+                    "    operations = [migrations.CreateModel(name='Order', "
+                    "fields=[('code', models.CharField(max_length=100))])]\n",
+                )
+                _write(
+                    app, "0002_opaque",
+                    "from django.db import migrations, models\n"
+                    "WIDEN = migrations.AlterField('order', 'code', models.CharField(max_length=300))\n"
+                    "MODEL_NAME = 'order'\nFIELD_NAME = 'code'\n"
+                    "def make_operations(): return [WIDEN]\n"
+                    "class CustomAlterField(migrations.AlterField): pass\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = [('orders', '0001_initial')]\n"
+                    f"    operations = {operations}\n",
+                )
+                for name, dependency, length in [
+                    ("0003_narrow", "0002_opaque", 200),
+                    ("0004_widen", "0003_narrow", 250),
+                ]:
+                    _write(
+                        app, name,
+                        "from django.db import migrations, models\n"
+                        "class Migration(migrations.Migration):\n"
+                        f"    dependencies = [('orders', '{dependency}')]\n"
+                        "    operations = [migrations.AlterField('order', 'code', "
+                        f"models.CharField(max_length={length}))]\n",
+                    )
+                findings = _by_rule(analyze_migration_risks(tmp, current_schema={}))
+                self.assertEqual(
+                    [
+                        f.migration for f in findings.get("alter_field_char_length", [])
+                        if f.model == "order"
+                    ],
+                    ["0003_narrow"],
+                )
+
     def test_char_field_length_change_flagged(self) -> None:
         with TemporaryDirectory() as tmp:
             app = Path(tmp) / "orders"
@@ -688,6 +914,24 @@ class RunSQLTest(unittest.TestCase):
             )
             findings = analyze_migration_risks(tmp, current_schema=_empty_schema())
             self.assertNotIn("runsql_no_reverse", _by_rule(findings))
+
+    def test_positive_explicit_none_reverse(self) -> None:
+        # Django's RunSQL.reversible is ``reverse_sql is not None``.
+        for call in (
+            "migrations.RunSQL('UPDATE orders SET x=1', None)",
+            "migrations.RunSQL('UPDATE orders SET x=1', reverse_sql=None)",
+        ):
+            with self.subTest(call=call), TemporaryDirectory() as tmp:
+                app = Path(tmp) / "orders"
+                _write(
+                    app, "0001_initial",
+                    "from django.db import migrations\n"
+                    "class Migration(migrations.Migration):\n"
+                    "    dependencies = []\n"
+                    f"    operations = [{call}]\n",
+                )
+                findings = analyze_migration_risks(tmp, current_schema=_empty_schema())
+                self.assertIn("runsql_no_reverse", _by_rule(findings))
 
 
 # ---------------------------------------------------------------------------
@@ -1341,6 +1585,60 @@ class RealWorldPrecisionTest(unittest.TestCase):
             header="DROP = 'DROP FUNCTION f'\n",
         )
         self.assertEqual(ddl_first["add_field_not_null_no_default"][0].severity, "critical")
+
+    def test_unpacked_field_options_are_warning_low(self) -> None:
+        rules = self._rules(
+            self._add("models.CharField(**app_settings.HARDWARE_ID_OPTIONS)")
+        )
+        hits = rules["add_field_not_null_no_default"]
+        self.assertEqual(len(hits), 1)
+        finding = hits[0]
+        self.assertEqual((finding.severity, finding.confidence), ("warning", "low"))
+        self.assertIn("**", finding.description)
+        self.assertIn("null=True", finding.description)
+        self.assertIn("default", finding.description)
+        self.assertNotIn("IntegrityError", finding.description)
+
+    def test_unpacked_explicit_null_false_may_supply_a_default(self) -> None:
+        rules = self._rules(self._add("models.CharField(null=False, **extra)"))
+        hits = rules["add_field_not_null_no_default"]
+        self.assertEqual(len(hits), 1)
+        finding = hits[0]
+        self.assertEqual((finding.severity, finding.confidence), ("warning", "low"))
+        self.assertIn("**", finding.description)
+        self.assertIn("default", finding.description)
+        # null=False is on the call, so the note must name the default only.
+        self.assertNotIn("null=True", finding.description)
+        self.assertNotIn("could not be read", finding.description)
+        self.assertNotIn("IntegrityError", finding.description)
+
+    def test_unpacked_literal_charfield_stays_critical(self) -> None:
+        rules = self._rules(self._add("models.CharField(max_length=32)"))
+        hits = rules["add_field_not_null_no_default"]
+        self.assertEqual(len(hits), 1)
+        finding = hits[0]
+        self.assertEqual((finding.severity, finding.confidence), ("critical", "high"))
+
+    def test_unpacked_null_true_is_not_reported(self) -> None:
+        rules = self._rules(self._add("models.CharField(null=True, **extra)"))
+        self.assertNotIn("add_field_not_null_no_default", rules)
+
+    def test_unpacked_explicit_default_is_not_reported(self) -> None:
+        rules = self._rules(self._add('models.CharField(default="ready", **extra)'))
+        self.assertNotIn("add_field_not_null_no_default", rules)
+
+    def test_unpacked_options_outrank_an_earlier_runpython(self) -> None:
+        add = self._add("models.CharField(**app_settings.HARDWARE_ID_OPTIONS)")
+        rules = self._rules(
+            "        migrations.RunPython(wipe, migrations.RunPython.noop),\n" + add
+        )
+        hits = rules["add_field_not_null_no_default"]
+        self.assertEqual(len(hits), 1)
+        finding = hits[0]
+        self.assertEqual((finding.severity, finding.confidence), ("warning", "low"))
+        self.assertIn("**", finding.description)
+        self.assertIn("null=True", finding.description)
+        self.assertNotIn("IntegrityError", finding.description)
 
     def test_name_brought_back_later_is_not_still_referenced(self) -> None:
         schema = {"orders": {"order": {"id", "groups", "status"}}}

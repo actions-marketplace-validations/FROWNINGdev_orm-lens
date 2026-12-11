@@ -69,6 +69,16 @@ def _module_path_from_file(root: Path, path: Path) -> str:
     except ValueError:
         rel = path
     parts = list(rel.parts)
+    # Drop leading directories that aren't packages (src/ in a src layout):
+    # the import path starts at the topmost directory, going up from the
+    # file, that still has an __init__.py.
+    first_package = len(parts) - 1
+    folder = path.parent
+    while first_package > 0 and (folder / "__init__.py").is_file():
+        first_package -= 1
+        folder = folder.parent
+    if first_package < len(parts) - 1:
+        parts = parts[first_package:]
     if parts and parts[-1].endswith(".py"):
         parts[-1] = parts[-1][:-3]
     if parts and parts[-1] == "__init__":
@@ -312,7 +322,7 @@ def signal_graph(
 
     from .parser import iter_workspace_py_files  # local to avoid cycles
     py_files: list[Path] = list(iter_workspace_py_files(root_path))
-    parsed: list[tuple[Path, ast.Module, str]] = []
+    candidate_sources: list[tuple[Path, str, str]] = []
 
     # Pass 1 — collect Signal() definitions so pass 2 can resolve .send()
     # against them.
@@ -321,12 +331,18 @@ def signal_graph(
             source = py.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        # Python normalizes Unicode identifiers; ASCII token checks alone
+        # could miss spellings such as Ｓｉｇｎａｌ or ｓｅｎｄ.
+        non_ascii = not source.isascii()
+        module_path = _module_path_from_file(root_path, py)
+        if non_ascii or any(token in source for token in ("receiver", "connect", "send")):
+            candidate_sources.append((py, source, module_path))
+        if not non_ascii and "Signal" not in source:
+            continue
         try:
             tree = ast.parse(source, filename=str(py))
         except SyntaxError:
             continue
-        module_path = _module_path_from_file(root_path, py)
-        parsed.append((py, tree, module_path))
         module_defs: dict[str, str] = {}
         for var_name, lineno in _iter_signal_definitions(tree):
             fqn = f"{module_path}.{var_name}" if module_path else var_name
@@ -378,7 +394,11 @@ def signal_graph(
         edges.append(edge)
 
     # Pass 2 — decorators, .connect() and .send() calls.
-    for py, tree, module_path in parsed:
+    for py, source, module_path in candidate_sources:
+        try:
+            tree = ast.parse(source, filename=str(py))
+        except SyntaxError:
+            continue
         receiver_aliases = _collect_receiver_aliases(tree)
         model_signal_aliases = _collect_model_signal_aliases(tree)
         # Walk all functions (module-level + nested) for @receiver decorators.

@@ -24,6 +24,7 @@ SCHEMA = {
     "Profile": {"user": "o2o", "email": "scalar"},
     "User": {"email": "scalar"},
 }
+SLOT_SCHEMA = {"Room": {"name": "scalar"}, "Slot": {"room": "fk"}}
 
 
 def test_dict_values_do_not_look_like_querysets(tmp_path: Path) -> None:
@@ -88,8 +89,8 @@ def test_projection_does_not_hide_queries_on_outer_loop_models(tmp_path: Path) -
     findings = scan_for_nplusone(str(tmp_path), SCHEMA)
     assert [(f.loop_var, f.suggested_fix) for f in findings] == [
         ("post", '.select_related("author")'),
-        ("post", '.prefetch_related("tags")'),
-        ("post", '.prefetch_related("tags")'),
+        ("post", "Move or batch the per-row operation on `tags`."),
+        ("post", "Move or batch the per-row operation on `tags`."),
     ]
 
 
@@ -280,7 +281,7 @@ def test_manager_get_with_lookups_is_still_flagged(tmp_path: Path) -> None:
         "        print(post.tags.get(pk=1))\n",
     )
     (finding,) = scan_for_nplusone(str(tmp_path), SCHEMA)
-    assert finding.suggested_fix == '.prefetch_related("tags")'
+    assert finding.suggested_fix == "Move or batch the per-row operation on `tags`."
 
 
 def test_relation_read_inside_dict_get_arguments_is_still_flagged(tmp_path: Path) -> None:
@@ -317,8 +318,8 @@ def test_schema_less_scan_never_suggests_both_clauses_for_one_field(tmp_path: Pa
         "        print(profile.user.email)\n"
         "        profile.user.delete()\n",
     )
-    for finding in scan_for_nplusone(str(tmp_path), None):
-        assert 'prefetch_related("user")' not in finding.suggested_fix
+    (finding,) = scan_for_nplusone(str(tmp_path), None)
+    assert finding.suggested_fix == '.select_related("user")'
 
 
 def test_assigning_a_relation_is_not_reading_it(tmp_path: Path) -> None:
@@ -489,3 +490,243 @@ def test_unknown_loop_model_still_guesses_names_that_are_a_relation_somewhere(tm
     (finding,) = scan_for_nplusone(str(tmp_path), schema)
     assert finding.accessed == ["owner", "missing"]
     assert finding.confidence == "medium"
+
+
+def test_loop_over_a_model_variable_skips_scalars_but_keeps_relations(tmp_path: Path) -> None:
+    # Baserow application_types.py: the root of `model.objects.all()` is a
+    # variable, so `row.created_on.isoformat()` got select_related("created_on").
+    _write(
+        tmp_path / "shop" / "models.py",
+        "from django.db import models\n"
+        "\n"
+        "\n"
+        "class Owner(models.Model):\n"
+        "    name = models.CharField(max_length=100)\n"
+        "\n"
+        "\n"
+        "class Row(models.Model):\n"
+        "    owner = models.ForeignKey(Owner, on_delete=models.CASCADE)\n"
+        "    created_on = models.DateTimeField()\n"
+        "\n"
+        "    @classmethod\n"
+        "    def show(cls):\n"
+        "        for row in cls.objects.all():\n"
+        "            print(row.created_on.isoformat())\n",
+    )
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def export(model):\n"
+        "    for row in model.objects.all():\n"
+        "        print(row.created_on.isoformat())\n"
+        "\n"
+        "\n"
+        "def owners(model):\n"
+        "    for row in model.objects.all():\n"
+        "        print(row.owner.name, row.created_on.isoformat())\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), scan_workspace(str(tmp_path)))
+    assert finding.line == 7
+    assert finding.accessed == ["owner"]
+    assert finding.confidence == "medium"
+
+
+def test_model_variable_still_guesses_a_name_that_is_a_relation_somewhere(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "def rows(model):\n"
+        "    for x in model.objects.all():\n"
+        "        print(x.owner.name, x.title.upper(), x.missing.value)\n",
+    )
+    schema = {
+        "Note": {"owner": "scalar", "title": "scalar"},
+        "Ticket": {"owner": "fk"},
+    }
+    (finding,) = scan_for_nplusone(str(tmp_path), schema)
+    assert finding.accessed == ["owner", "missing"]
+
+
+GFK_MODELS = (
+    "from django.contrib.contenttypes.fields import GenericForeignKey\n"
+    "from django.contrib.contenttypes.models import ContentType\n"
+    "from django.db import models\n"
+    "\n"
+    "\n"
+    "class Article(models.Model):\n"
+    "    title = models.CharField(max_length=100)\n"
+    "\n"
+    "\n"
+    "class ArticleForObject(models.Model):\n"
+    "    article = models.ForeignKey(Article, on_delete=models.CASCADE)\n"
+    "    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)\n"
+    "    object_id = models.PositiveIntegerField()\n"
+    '    content_object = GenericForeignKey("content_type", "object_id")\n'
+    "    is_mptt = models.BooleanField(default=False)\n"
+)
+
+
+def test_generic_foreign_key_on_a_reverse_manager_is_prefetched(tmp_path: Path) -> None:
+    # django-wiki models/article.py: select_related() cannot follow a
+    # GenericForeignKey and raises FieldError.
+    _write(tmp_path / "wiki" / "models.py", GFK_MODELS)
+    _write(
+        tmp_path / "wiki" / "views.py",
+        "def ancestors(article):\n"
+        "    for obj in article.articleforobject_set.filter(is_mptt=True):\n"
+        "        yield from obj.content_object.get_ancestors()\n",
+    )
+    index = scan_workspace(str(tmp_path))
+    for schema in (index, index.to_dict()):
+        (finding,) = scan_for_nplusone(str(tmp_path), schema)
+        assert finding.line == 2
+        assert finding.accessed == ["content_object"]
+        assert finding.suggested_fix == '.prefetch_related("content_object")'
+
+
+def test_generic_foreign_key_on_a_known_model_is_prefetched(tmp_path: Path) -> None:
+    _write(tmp_path / "wiki" / "models.py", GFK_MODELS)
+    _write(
+        tmp_path / "wiki" / "views.py",
+        "from .models import ArticleForObject\n"
+        "\n"
+        "\n"
+        "def objects():\n"
+        "    for obj in ArticleForObject.objects.select_related(\"content_object\"):\n"
+        "        print(obj.content_object.pk, obj.article.title)\n"
+        "    for obj in ArticleForObject.objects.prefetch_related(\"content_object\"):\n"
+        "        print(obj.content_object.pk)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), scan_workspace(str(tmp_path)))
+    assert finding.line == 5
+    assert finding.accessed == ["article", "content_object"]
+    assert finding.confidence == "high"
+    assert finding.suggested_fix == '.select_related("article").prefetch_related("content_object")'
+
+
+def test_describe_shows_a_generic_foreign_key(tmp_path: Path) -> None:
+    _write(tmp_path / "wiki" / "models.py", GFK_MODELS)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert main(["describe", "ArticleForObject", "--path", str(tmp_path)]) == 0
+    assert '| `content_object` | GenericForeignKey | `"content_type", "object_id"` |' in out.getvalue()
+
+def test_unknown_loop_model_skips_model_internals_and_dunders(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "def labels(review):\n"
+        "    for score in review.scores.all():\n"
+        "        print(score._meta.get_field('label').verbose_name)\n"
+        "        print(score._state.adding, score._prefetched_objects_cache)\n"
+        "        print(list(score._prefetched_objects_cache.values()))\n"
+        "\n"
+        "\n"
+        "def tags(value):\n"
+        "    for item in value.all():\n"
+        "        print(item.__class__.__name__)\n",
+    )
+    assert scan_for_nplusone(str(tmp_path), {}) == []
+
+
+def test_unknown_loop_model_still_reports_relation_alongside_model_internals(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "views.py",
+        "def labels(review):\n"
+        "    for score in review.scores.all():\n"
+        "        print(score._meta.get_field('label').verbose_name)\n"
+        "        print(score.label.name)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), {})
+    assert finding.accessed == ["label"]
+    assert finding.suggested_fix == '.select_related("label")'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """
+        slots = Slot.objects.select_related("room")
+        slots = slots.order_by("id")
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.select_related("room")
+        if flag:
+            slots = slots.filter(id=1)
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.select_related("room")
+        if flag:
+            slots = slots.exclude(id=1)
+        for slot in slots:
+        """,
+        """
+        slots = Slot.objects.filter(id__gt=0).select_related("room")
+        for slot in slots.iterator():
+        """,
+    ],
+    ids=["reorder", "filter-in-branch", "exclude-in-branch", "iterator"],
+)
+def test_rebinding_a_queryset_keeps_its_select_related(tmp_path: Path, body: str) -> None:
+    # pretalx, Misago, Nautobot, saleor (#372): rebinding a queryset dropped the
+    # select_related of its earlier binding.
+    statements = dedent(body).strip()
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def a(flag):\n"
+        + "".join(f"    {line}\n" for line in statements.splitlines())
+        + "        print(slot.room.name)\n",
+    )
+    assert scan_for_nplusone(str(tmp_path), SLOT_SCHEMA) == []
+
+
+def test_rebinding_without_select_related_still_reports_the_relation(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "shop" / "views.py",
+        "def a():\n"
+        "    slots = Slot.objects.all()\n"
+        '    slots = slots.order_by("id")\n'
+        "    for slot in slots:\n"
+        "        print(slot.room.name)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), SLOT_SCHEMA)
+    assert finding.accessed == ["room"]
+    assert finding.confidence == "high"
+    assert finding.suggested_fix == '.select_related("room")'
+
+
+@pytest.mark.parametrize(
+    "binding",
+    ["self.get_queryset()", "super().get_queryset()"],
+    ids=["get-queryset", "super-get-queryset"],
+)
+def test_rebinding_an_unrooted_queryset_is_still_checked(tmp_path: Path, binding: str) -> None:
+    # A view's own queryset has no model root; the rebound loop is still checked
+    # as an unknown queryset, as before #372.
+    _write(
+        tmp_path / "views.py",
+        "class PostList:\n"
+        "    def get(self):\n"
+        f"        posts = {binding}\n"
+        "        posts = posts.filter(active=True)\n"
+        "        for post in posts:\n"
+        "            print(post.author.name)\n",
+    )
+    (finding,) = scan_for_nplusone(str(tmp_path), SCHEMA)
+    assert finding.accessed == ["author"]
+    assert finding.confidence == "medium"
+
+
+def test_rebinding_a_preloaded_related_manager_keeps_its_select_related(tmp_path: Path) -> None:
+    # Nautobot `dcim/models/racks.py` (#372): a related manager's queryset has no
+    # model root, but its select_related still covers the loop after an exclude().
+    _write(
+        tmp_path / "models.py",
+        "class Rack:\n"
+        "    def units(self, exclude=None):\n"
+        '        posts = self.posts.select_related("author").filter(active=True)\n'
+        "        if exclude is not None:\n"
+        "            posts = posts.exclude(pk__in=exclude)\n"
+        "        for post in posts:\n"
+        "            print(post.author.name)\n",
+    )
+    assert scan_for_nplusone(str(tmp_path), SCHEMA) == []

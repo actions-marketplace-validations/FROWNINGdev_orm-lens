@@ -2,8 +2,8 @@
 
 Standout MCP capability: agents debugging migration conflicts can inspect the
 per-app dependency graph without importing user code or running
-``manage.py showmigrations``. Every field is extracted from a plain
-``ast.parse`` of ``<app>/migrations/*.py``.
+``manage.py showmigrations``. Every field is extracted from the AST of
+``<app>/migrations/*.py``.
 
 Returned shape (see :func:`describe_migration_dependency`):
 ``{app_label, migrations[{name, dependencies, operations}], roots, leaves,
@@ -28,6 +28,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .sqlalchemy_parser import parse_source
 
 # Django's loader imports every module in the package whose name does not start
 # with "_" or "~", so a numeric prefix is not a reliable filter: hand-inserted
@@ -65,25 +67,51 @@ _KNOWN_OP_TYPES = frozenset(
 
 
 def _find_migrations_dirs(root: str, app_label: str) -> list[Path]:
-    """Walk ``root`` and return every ``<app_label>/migrations`` folder found.
+    """Walk ``root`` and return every migrations folder whose app is ``app_label``.
 
-    A workspace may contain the same app label in multiple locations
-    (mono-repos, vendored copies). We union them so the caller sees every
-    migration file matching the label. An app is also found by the label its
-    ``apps.py`` declares, so ``misago_threads`` finds ``threads/migrations``.
+    An app's label is its literal ``AppConfig.label`` when the sibling
+    ``apps.py`` sets one, the label its own migrations use in their
+    dependency tuples when those settle it, and the folder name otherwise.
+    Matching on the label rather than the folder name means an app living
+    in a folder called ``tests`` with ``label = "mixins_tests"`` is found
+    under ``mixins_tests`` — and not under ``tests``, where it used to be
+    merged with every other folder of that name. One exception: when no
+    app in the workspace actually carries the queried label, the folder
+    name still addresses the app that lives there, so ``migration-deps
+    threads`` finds the app whose configured label is ``forum_threads``
+    (#327). A workspace may still contain the same app in multiple
+    locations (mono-repos, vendored copies); those union, as before.
     """
+    apps = _find_all_migration_apps(root)
+    configured_by_dir = {
+        mig_dir: _configured_app_label(mig_dir.parent) for _, mig_dir in apps
+    }
+    claimed = {
+        configured_by_dir[mig_dir] or directory_label
+        for directory_label, mig_dir in apps
+    }
     matches: list[Path] = []
-    root_path = Path(root)
-    for dirpath, dirnames, _filenames in os.walk(root_path):
-        # skip hidden / virtualenv-ish trees for perf and correctness
-        dirnames[:] = [
-            d for d in dirnames
-            if not d.startswith(".") and d not in ("node_modules", "venv", ".venv", "env")
-        ]
-        if os.path.basename(dirpath) == "migrations":
-            parent = os.path.basename(os.path.dirname(dirpath))
-            if parent == app_label or _configured_app_label(Path(dirpath).parent) == app_label:
-                matches.append(Path(dirpath))
+    for directory_label, mig_dir in apps:
+        configured = configured_by_dir[mig_dir]
+        if configured is not None:
+            if configured == app_label or (
+                directory_label == app_label and app_label not in claimed
+            ):
+                matches.append(mig_dir)
+            continue
+        if directory_label == app_label:
+            matches.append(mig_dir)
+            continue
+        deps_by_name: dict[str, list[list[str]]] = {}
+        for py in _iter_migration_files(mig_dir):
+            tree = _read_migration_tree(py)
+            if tree is None:
+                continue
+            cls = _find_migration_class(tree)
+            if cls is not None:
+                deps_by_name[py.stem] = _migration_dependencies(cls)
+        if deps_by_name and _resolve_app_label(deps_by_name, directory_label) == app_label:
+            matches.append(mig_dir)
     return matches
 
 
@@ -277,11 +305,8 @@ def _read_migration_tree(path: Path) -> ast.Module | None:
     """The AST of one migration module, or ``None`` if it cannot be read."""
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    try:
-        return ast.parse(source, filename=str(path))
-    except SyntaxError:
+        return parse_source(source, filename=str(path))
+    except (OSError, SyntaxError):
         return None
 
 
@@ -396,7 +421,8 @@ def _compute_roots_leaves_cross(
 def describe_migration_dependency(app_label: str, root: str) -> dict[str, Any]:
     """Return the migration DAG for a Django app, extracted via pure AST parse.
 
-    :param app_label: the Django app name (folder name that contains ``migrations/``)
+    :param app_label: the Django app label (``AppConfig.label``; the folder
+        name that contains ``migrations/`` when no label is configured)
     :param root: workspace root to scan
     :returns: dict per module docstring. On missing folder, includes ``error``.
     """
@@ -576,12 +602,14 @@ def _field_type(call: ast.Call) -> str | None:
 
 
 # Field classes that add no column to the model's own table: a join table
-# (M2M and its third-party twins) or nothing at all (GenericRelation).
+# (M2M and its third-party twins) or nothing at all (GenericRelation,
+# GenericForeignKey).
 _NO_COLUMN_FIELDS = frozenset(
     {
         "ManyToManyField",
         "TaggableManager",
         "GenericRelation",
+        "GenericForeignKey",
         "ParentalManyToManyField",
         "SortedManyToManyField",
         "TreeManyToManyField",
@@ -703,13 +731,19 @@ def _resolve_app_label(deps_by_name: dict[str, list[list[str]]], app_label: str)
     migration before a dependency that does not exist), so the labels on those
     tuples are the candidates. Prefer the directory name when it appears, take
     a lone alternative, and stay silent when the evidence is ambiguous.
+
+    A dependency whose name equals the depending file's own name is not a
+    candidate: a migration cannot depend on itself, so such a tuple points
+    at another app's same-named migration (the common case is a lone
+    ``0001_initial`` depending on another app's ``0001_initial``) and says
+    nothing about this app's label.
     """
     local = set(deps_by_name)
     labels = {
         dep[0]
-        for pairs in deps_by_name.values()
+        for own_name, pairs in deps_by_name.items()
         for dep in pairs
-        if len(dep) > 1 and dep[1] in local
+        if len(dep) > 1 and dep[1] in local and dep[1] != own_name
     }
     if app_label in labels:
         return app_label
@@ -914,7 +948,11 @@ def _build_current_schema(
             # drift. Reported as #58 against django-guardian, where four such
             # fields read as "migrated but no longer declared".
             name = model.name.lower()
-            app_map[name] = {f.name for f in model.all_fields()}
+            # A GenericForeignKey is a private field: Django never writes it
+            # to a migration, so it is not a declared column.
+            app_map[name] = {
+                f.name for f in model.all_fields() if f.type != "GenericForeignKey"
+            }
             if parent_links is not None:
                 parent_links.setdefault(app_label, {})[name] = model.implicit_parent_links
     return schema
@@ -1083,8 +1121,8 @@ def _tree_has_data_op(tree: ast.Module) -> bool:
 class MigrationRiskAnalyzer:
     """AST-walk one migration file and emit :class:`MigrationRisk` findings.
 
-    Stateless per call — construct with the enclosing context (app label,
-    migration index within its app, current schema) and call
+    Construct with the enclosing context (app label, migration index within
+    its app, current schema, replayed field lengths) and call
     :meth:`analyze`. The analyzer does not import Django, does not execute
     the migration; it only inspects the ``operations = [...]`` list of the
     ``Migration`` class via ``ast``.
@@ -1098,6 +1136,7 @@ class MigrationRiskAnalyzer:
         migration_index: int,
         current_schema: dict[str, dict[str, set]] | None = None,
         earlier_data_ops: bool = False,
+        field_lengths: dict[tuple[str, str], int] | None = None,
     ) -> None:
         self.file_path = file_path
         self.app = app
@@ -1141,18 +1180,14 @@ class MigrationRiskAnalyzer:
         self.data_op_positions: list[int] = []
         self.created_at: dict[str, int] = {}
         self.module_strings: dict[str, str] = {}
+        self.field_lengths = field_lengths if field_lengths is not None else {}
 
     # ------------------------------------------------------------------
     # Entry
     # ------------------------------------------------------------------
     def analyze(self) -> list[MigrationRisk]:
-        try:
-            source = self.file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return []
-        try:
-            tree = ast.parse(source, filename=str(self.file_path))
-        except SyntaxError:
+        tree = _read_migration_tree(self.file_path)
+        if tree is None:
             return []
 
         # Module-level string constants, so RunSQL(SOME_SQL) can be read.
@@ -1170,11 +1205,25 @@ class MigrationRiskAnalyzer:
                     self.is_squashed = bool(stmt.value.elts)
                 if "initial" in targets and isinstance(stmt.value, ast.Constant):
                     self.is_initial = stmt.value.value is True
-            for stmt in assigns:
-                targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-                if "operations" not in targets:
+            # An independent assignment replaces earlier operations. A value
+            # that builds on them must retain their findings; compound values
+            # still invalidate length history in _walk_operations.
+            values: list[ast.expr] = []
+            for operation_stmt in node.body:
+                if isinstance(operation_stmt, ast.Assign):
+                    operation_targets = operation_stmt.targets
+                    value = operation_stmt.value
+                elif isinstance(operation_stmt, ast.AnnAssign) and operation_stmt.value is not None:
+                    operation_targets = [operation_stmt.target]
+                    value = operation_stmt.value
+                else:
                     continue
-                self._walk_operations(stmt.value)
+                if any(isinstance(t, ast.Name) and t.id == "operations" for t in operation_targets):
+                    if not any(isinstance(n, ast.Name) and n.id == "operations" for n in ast.walk(value)):
+                        values.clear()
+                    values.append(value)
+            for value in values:
+                self._walk_operations(value)
             break  # only first Migration class
         return self.findings
 
@@ -1183,12 +1232,30 @@ class MigrationRiskAnalyzer:
     # ------------------------------------------------------------------
     def _walk_operations(self, ops_node: ast.AST) -> None:
         if not isinstance(ops_node, (ast.List, ast.Tuple)):
+            self.field_lengths.clear()
             return
         for position, elt in enumerate(ops_node.elts):
             if not isinstance(elt, ast.Call):
+                self.field_lengths.clear()
                 continue
             op = _call_op_name(elt)
+            if op == "SeparateDatabaseAndState":
+                # State-only operations bring fields back in the historical
+                # state without touching the database. Record introductions
+                # from state_operations so a later RemoveField is not reported
+                # as "still referenced" when the field was re-introduced. Do
+                # not run the other checks: these ops never hit the database.
+                state_ops = _get_kwarg(elt, "state_operations")
+                if isinstance(state_ops, (ast.List, ast.Tuple)):
+                    for inner in state_ops.elts:
+                        if isinstance(inner, ast.Call):
+                            inner_op = _call_op_name(inner)
+                            if inner_op is not None:
+                                self._record_introduction(inner_op, inner)
+                self.field_lengths.clear()
+                continue
             if op is None or op not in _KNOWN_OP_TYPES:
+                self.field_lengths.clear()
                 continue
             if op == "CreateModel":
                 created = _kwarg_literal(elt, "name")
@@ -1213,7 +1280,67 @@ class MigrationRiskAnalyzer:
                     # realistically raise. Never let a single malformed op sink
                     # the run — but propagate MemoryError, KeyboardInterrupt,
                     # SystemExit, or any unexpected class so real bugs surface.
+                    self.field_lengths.clear()
                     continue
+            self._record_field_lengths(op, elt)
+
+    def _record_field_lengths(self, op: str, call: ast.Call) -> None:
+        """Replay known varchar lengths after checking the operation's old state."""
+        if op == "RunSQL":
+            state_ops = _get_kwarg(call, "state_operations")
+            if state_ops is not None and (
+                not isinstance(state_ops, (ast.List, ast.Tuple)) or state_ops.elts
+            ):
+                self.field_lengths.clear()
+            return
+        if op in ("CreateModel", "DeleteModel", "RenameModel"):
+            model = _kwarg_literal(call, "old_name" if op == "RenameModel" else "name")
+            if not isinstance(model, str):
+                self.field_lengths.clear()
+                return
+            model = model.lower()
+            previous = {key: value for key, value in self.field_lengths.items() if key[0] == model}
+            for key in previous:
+                del self.field_lengths[key]
+            if op == "RenameModel":
+                new_name = _kwarg_literal(call, "new_name")
+                if isinstance(new_name, str):
+                    for (_, name), length in previous.items():
+                        self.field_lengths[new_name.lower(), name] = length
+            elif op == "CreateModel":
+                fields = _get_kwarg(call, "fields")
+                if isinstance(fields, (ast.List, ast.Tuple)):
+                    for item in fields.elts:
+                        if isinstance(item, (ast.List, ast.Tuple)) and len(item.elts) == 2:
+                            name = _literal_or_none(item.elts[0])
+                            if isinstance(name, str):
+                                self._set_field_length(model, name, item.elts[1])
+            return
+
+        if op not in ("AddField", "AlterField", "RemoveField", "RenameField"):
+            return
+        model = _kwarg_literal(call, "model_name")
+        name = _kwarg_literal(call, "old_name" if op == "RenameField" else "name")
+        if not isinstance(model, str) or not isinstance(name, str):
+            self.field_lengths.clear()
+            return
+        model = model.lower()
+        if op in ("AddField", "AlterField"):
+            self._set_field_length(model, name, _get_kwarg(call, "field"))
+        elif op in ("RemoveField", "RenameField"):
+            previous_length = self.field_lengths.pop((model, name), None)
+            if op == "RenameField":
+                new_name = _kwarg_literal(call, "new_name")
+                if isinstance(new_name, str) and previous_length is not None:
+                    self.field_lengths[model, new_name] = previous_length
+
+    def _set_field_length(self, model: str, name: str, node: ast.AST | None) -> None:
+        self.field_lengths.pop((model, name), None)
+        field = _field_call(node)
+        if field is not None and (_field_type(field) or "").endswith(_CHAR_FIELD_SUFFIXES):
+            length = _kwarg_literal(field, "max_length")
+            if isinstance(length, int):
+                self.field_lengths[model, name] = length
 
     # ------------------------------------------------------------------
     # Helpers to record findings
@@ -1368,7 +1495,23 @@ class MigrationRiskAnalyzer:
                 f"default; existing rows will raise IntegrityError."
             )
             nn_confidence, nn_severity = "high", "critical"
-            if self.data_op_before:
+            if any(kw.arg is None for kw in field_call.keywords):
+                # ``**options`` can hide null=True or a default. An explicit
+                # null=False fixes nullability, so only the default is
+                # uncertain; otherwise either option may be in the mapping.
+                # The mapping was not read, so this is warning/low rather
+                # than the warning/medium used for an earlier data operation.
+                uncertain = (
+                    "a default"
+                    if _kwarg_literal(field_call, "null") is False
+                    else "null=True or a default"
+                )
+                description = (
+                    f"May add a NOT NULL column '{name}' to '{model}' without a "
+                    f"default: ** may supply {uncertain}."
+                )
+                nn_confidence, nn_severity = "low", "warning"
+            elif self.data_op_before:
                 # A RunPython, or a RunSQL that deletes or updates rows, runs
                 # first. It may empty or backfill the table; say so instead of
                 # calling it certain.
@@ -1682,16 +1825,31 @@ class MigrationRiskAnalyzer:
         # EmailField and URLField are CharFields too (a varchar column), and
         # so are project subclasses named like them.
         if field_type.endswith(_CHAR_FIELD_SUFFIXES) and isinstance(max_len, int):
-            self._add(
-                call,
-                "AlterField",
-                rule="alter_field_char_length",
-                description=(
+            previous_length = (
+                self.field_lengths.get((model.lower(), name))
+                if isinstance(model, str) and isinstance(name, str)
+                else None
+            )
+            if previous_length is not None and max_len >= previous_length:
+                return
+            if previous_length is not None:
+                description = (
+                    f"Narrows '{model}.{name}' to {field_type}(max_length={max_len}), "
+                    f"{previous_length} → {max_len}; rows longer than {max_len} chars "
+                    "will fail. Postgres may rewrite the table under an ACCESS EXCLUSIVE lock."
+                )
+            else:
+                description = (
                     f"Alters '{model}.{name}' to {field_type}(max_length="
                     f"{max_len}); if this narrows the column, rows longer "
                     f"than {max_len} chars will fail; either way Postgres "
                     f"may rewrite the table under an ACCESS EXCLUSIVE lock."
-                ),
+                )
+            self._add(
+                call,
+                "AlterField",
+                rule="alter_field_char_length",
+                description=description,
                 mitigation=(
                     "Verify no existing row exceeds the new length. Use "
                     "ALTER TABLE ... ALTER COLUMN ... TYPE with USING and "
@@ -1737,11 +1895,23 @@ class MigrationRiskAnalyzer:
     # ------------------------------------------------------------------
     # Rule 6: RunSQL without reverse_sql
     # ------------------------------------------------------------------
+    @staticmethod
+    def _lacks_reverse(call: ast.Call, name: str) -> bool:
+        """True when ``reverse_sql`` / ``reverse_code`` is missing or ``None``.
+
+        Django treats an explicit ``None`` exactly like a missing argument:
+        ``reversible`` is ``reverse_sql is not None`` (``reverse_code`` for
+        RunPython) and the backwards step raises ``NotImplementedError``.
+        """
+        reverse_node = _get_kwarg(call, name)
+        if reverse_node is None:
+            # A starred positional, e.g. ``RunSQL(sql, *rest)``, may carry it.
+            return len(call.args) < 2
+        return isinstance(reverse_node, ast.Constant) and reverse_node.value is None
+
     def _check_RunSQL(self, call: ast.Call) -> None:
         # positional args: (sql, reverse_sql=None, ...)
-        reverse_node = _get_kwarg(call, "reverse_sql")
-        has_reverse_positional = len(call.args) >= 2
-        if reverse_node is None and not has_reverse_positional:
+        if self._lacks_reverse(call, "reverse_sql"):
             self._add(
                 call,
                 "RunSQL",
@@ -1766,9 +1936,7 @@ class MigrationRiskAnalyzer:
         # Signature: RunPython(code, reverse_code=None, ...). A data
         # migration without a reverse makes ``migrate <app> zero`` /
         # rollback deploys fail at exactly the wrong moment.
-        reverse_node = _get_kwarg(call, "reverse_code")
-        has_reverse_positional = len(call.args) >= 2
-        if reverse_node is None and not has_reverse_positional:
+        if self._lacks_reverse(call, "reverse_code"):
             self._add(
                 call,
                 "RunPython",
@@ -1961,12 +2129,32 @@ def analyze_migration_risks(
         ordered = _replay_order(trees, app_label=app_label, infer_label=not has_configured_label)
         ordered_files = [path for path, _tree in ordered]
         parsed = [m for m in (_describe_migration(p, t) for p, t in ordered) if m]
+        effective_label = (
+            app_label
+            if has_configured_label
+            else _resolve_app_label({m["name"]: m["dependencies"] for m in parsed}, app_label)
+        )
+        deps_unknown = unreadable or any(m.get("dependencies_unknown") for m in parsed)
+        known_migrations = {m["name"] for m in parsed}
+        # Missing/opaque migrations and replacement histories cannot safely
+        # share lengths. Only operations within the same file share knowledge.
+        complete_history = (
+            bool(effective_label)
+            and not deps_unknown
+            and not any(m.get("replaces") for m in parsed)
+            and all(
+                app != effective_label or name in known_migrations
+                for migration in parsed
+                for app, name in migration["dependencies"]
+            )
+        )
 
         app_findings: list[tuple[int, MigrationRisk]] = []
         # (migration index, line, model, field-or-None) for every operation in
         # the app that brings a name (back) into existence.
         introduced: list[tuple[int, int, str, str | None]] = []
         seen_data_op = False
+        field_lengths: dict[tuple[str, str], int] = {}
         for idx, (path, tree) in enumerate(ordered):
             analyzer = MigrationRiskAnalyzer(
                 file_path=path,
@@ -1975,6 +2163,7 @@ def analyze_migration_risks(
                 migration_index=idx,
                 current_schema=current_schema,
                 earlier_data_ops=seen_data_op,
+                field_lengths=field_lengths if complete_history else None,
             )
             app_findings.extend((idx, f) for f in analyzer.analyze())
             introduced.extend((idx, line, m, fl) for line, m, fl in analyzer.introduced)
@@ -2004,12 +2193,6 @@ def analyze_migration_risks(
             # its parent looks like a leaf. We cannot tell the graph's shape,
             # so stay silent for the app. A file that does not parse (e.g.
             # Python 3.14 syntax on an older interpreter) leaves the same hole.
-            effective_label = (
-                app_label
-                if has_configured_label
-                else _resolve_app_label({m["name"]: m["dependencies"] for m in parsed}, app_label)
-            )
-            deps_unknown = unreadable or any(m.get("dependencies_unknown") for m in parsed)
             leaves = (
                 _compute_roots_leaves_cross(
                     _collapse_squashed(parsed, effective_label), effective_label
