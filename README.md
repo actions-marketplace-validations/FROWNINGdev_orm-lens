@@ -11,7 +11,7 @@
 
 ### ER diagrams, N+1 detection and migration-risk checks for Django and SQLAlchemy — without booting either.
 
-Your entire model graph — live in your editor sidebar, gating your CI, and answering your AI agent over MCP. All from static parsing: no database, no `runserver`, no working venv. Django models and migrations, SQLAlchemy models and Alembic revisions.
+Your entire model graph — live in your editor sidebar, gating your CI, and answering your AI agent over MCP. All from static parsing: no database, no `runserver`, no working venv. Django models and migrations, SQLAlchemy models and Alembic revisions. The CLI and the MCP server also read Prisma, Drizzle, Rails, EF Core, TypeORM, Sequelize, GORM, JPA and Laravel Eloquent schemas, and check SQL migrations ([preview](#-prisma-drizzle-rails-ef-core-typeorm-sequelize-gorm-jpa-and-eloquent-models-preview)).
 
 <sub>Formerly **django-orm-lens**. `pip install django-orm-lens` still works and installs orm-lens.</sub>
 
@@ -122,7 +122,7 @@ All of it is here, MIT-licensed, with no tier gate, no seat count, no account, a
 [![MCP Registry](https://img.shields.io/badge/MCP%20Registry-official-6f42c1?style=for-the-badge&labelColor=1e293b)](https://registry.modelcontextprotocol.io/)
 [![Glama](https://img.shields.io/badge/Glama.ai-listed-64748b?style=for-the-badge&labelColor=1e293b)](https://glama.ai/mcp/servers/FROWNINGdev/orm-lens)
 [![awesome-mcp-servers](https://img.shields.io/badge/awesome--mcp--servers-listed-16a34a?style=for-the-badge&logo=github&logoColor=white&labelColor=1e293b)](https://github.com/punkpeye/awesome-mcp-servers)
-[![mcp.so](https://img.shields.io/badge/mcp.so-listed-1f2937?style=for-the-badge&labelColor=1e293b)](https://mcp.so/servers/orm-lens)
+[![mcp.so](https://img.shields.io/badge/mcp.so-listed-1f2937?style=for-the-badge&labelColor=1e293b)](https://mcp.so/server/orm-lens/FROWNINGdev)
 
 </div>
 
@@ -554,7 +554,7 @@ The comment goes up **before** the job fails, so a blocked PR still explains why
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/FROWNINGdev/orm-lens
-    rev: py-v1.18.8
+    rev: py-v1.19.0
     hooks:
       - id: orm-lens-nplusone
       - id: orm-lens-migration-risk
@@ -589,11 +589,11 @@ repos:
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.8/templates/migration-risk.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.0/templates/migration-risk.yml
     inputs:
       path: backend            # project root, relative to the repository
       # severity: warning      # report warnings too; critical findings still fail the job
-  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.18.8/templates/nplusone.yml
+  - remote: https://raw.githubusercontent.com/FROWNINGdev/orm-lens/py-v1.19.0/templates/nplusone.yml
 ```
 
 Or write the job yourself:
